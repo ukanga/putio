@@ -95,6 +95,69 @@ credentials: anyone who has one can fetch the file without a token. They end up
 in shell history and in `aria2c`'s command line, which is visible to other users
 on a shared host.
 
+## Sync
+
+`putio sync` brings put.io folders down with [rclone](https://rclone.org): for
+each folder in a configuration file it downloads what is on put.io, moves each
+finished file into a destination folder, and deletes put.io's copy. Whatever picks the files up
+from there (a media server, an organizer, nothing at all) is up to you; putio
+only delivers into a folder.
+
+The configuration lives beside the token, at `~/.config/putio/config.toml` (or
+`$XDG_CONFIG_HOME/putio/config.toml`, or `--config PATH`, or `$PUTIO_CONFIG`):
+
+```toml
+[[folder]]
+name = "TV Shows"                       # for logs; optional
+putio_id = 123456789                    # app.put.io/files/<id>
+destination = "/media/tv"
+file_type = "VIDEO"                     # optional
+max_per_run = 1                         # optional; unlimited when absent
+delete_types = ["ARCHIVE", "IMAGE", "TEXT", "FILE"]
+
+[[folder]]
+name = "Movies"
+putio_id = 987654321
+destination = "~/Movies/put.io"
+layout = "mirror"                       # keep put.io's subfolders; default "flat"
+
+[rclone]                                # optional
+path = "/usr/bin/rclone"                # found automatically when absent
+streams = 10                            # connections per file
+```
+
+rclone has to be installed (`brew install rclone` on a Mac, `pacman -S rclone`
+on Arch, or a download from rclone.org). `putio` looks for it next to itself,
+on `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin`. It is run with the
+token in its environment and an in-memory configuration, so it needs no
+`rclone config` and leaves your own rclone setup alone.
+
+```sh
+putio sync          # prints each delivered file's path
+```
+
+How it behaves:
+
+- **A file appears in the destination only when it is complete.** It is
+  downloaded into `<destination>/.putio-incoming/<id>.part` and moved into place
+  with a rename, so nothing watching the destination sees half a file. Set
+  `staging` to keep downloads in progress somewhere else, on the same drive.
+- **Downloads are fast and checked.** rclone uses `streams` connections per
+  file, since put.io limits each one (about 1 MB/s each in testing), checks the
+  result against put.io's checksum, and retries failed parts. An interrupted
+  file starts again on the next run.
+- **Files rclone cannot name exactly are skipped**, with a warning: two files
+  of the same name in one put.io folder, and names with `/`, `\` or control
+  characters.
+- **A missing destination is skipped, not created.** It is most often an
+  unplugged drive, and creating it would fill the disk under the mount point.
+- **Nothing is overwritten.** A file already at the destination with put.io's
+  size counts as delivered and put.io's copy is deleted; one with a different
+  size is left alone, with a warning.
+- **One folder failing does not stop the others**; the command exits non-zero
+  if any failed.
+- `--per-page` is `per_page` here, and defaults to 10.
+
 ## Usage
 
 **List download URLs for every file in a folder:**

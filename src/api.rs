@@ -49,6 +49,27 @@ impl FileType {
             FileType::File => "FILE",
         }
     }
+
+    /// The type put.io calls `name`, in any case. `FOLDER` is not one.
+    pub fn from_api_name(name: &str) -> Option<FileType> {
+        FileType::ALL
+            .into_iter()
+            .find(|t| t.as_str().eq_ignore_ascii_case(name))
+    }
+}
+
+impl<'de> Deserialize<'de> for FileType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        FileType::from_api_name(&name).ok_or_else(|| {
+            let names: Vec<&str> = FileType::ALL.iter().map(|t| t.as_str()).collect();
+            serde::de::Error::custom(format!(
+                "unknown file type `{}`, expected one of {}",
+                name,
+                names.join(", ")
+            ))
+        })
+    }
 }
 
 /// A file or folder on put.io.
@@ -62,11 +83,32 @@ pub struct File {
     pub size: i64,
 }
 
+/// A file found by [`Client::list_tree`], with where it sits.
+#[derive(Debug)]
+pub struct Entry {
+    /// Folder names from the listed folder down to the file, outermost first.
+    /// Empty for a file directly inside the listed folder.
+    pub folders: Vec<String>,
+    pub file: File,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 struct Files {
     files: Vec<File>,
     status: String,
     total: i32,
+}
+
+/// The parts of `GET /files/{id}` that [`Client::folder_path`] needs.
+#[derive(Deserialize)]
+struct FileInfo {
+    file: FileInfoFile,
+}
+
+#[derive(Deserialize)]
+struct FileInfoFile {
+    name: String,
+    parent_id: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,42 +162,75 @@ impl Client {
 
     /// Recursively list files under `parent_id`, optionally filtered by
     /// `file_type` (e.g. `Some("VIDEO")`). Folders are walked, not returned.
-    ///
-    /// When `file_type` is `Some(t)`, the API returns only files of that type, so
-    /// folders are fetched separately to drive recursion. When `None`, a single
-    /// unfiltered call is used and folders are discovered inline.
     pub fn list_files(
         &self,
         parent_id: i64,
         per_page: i8,
         file_type: Option<&str>,
     ) -> Result<Vec<File>> {
-        let mut files: Vec<File> = Vec::new();
+        Ok(self
+            .list_tree(parent_id, per_page, file_type)?
+            .into_iter()
+            .map(|entry| entry.file)
+            .collect())
+    }
 
+    /// Like [`Client::list_files`], but each file comes with the names of the
+    /// folders between `parent_id` and it, outermost first.
+    ///
+    /// When `file_type` is `Some(t)`, the API returns only files of that type, so
+    /// folders are fetched separately to drive recursion. When `None`, a single
+    /// unfiltered call is used and folders are discovered inline.
+    pub fn list_tree(
+        &self,
+        parent_id: i64,
+        per_page: i8,
+        file_type: Option<&str>,
+    ) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        self.walk(parent_id, per_page, file_type, &[], &mut entries)?;
+        Ok(entries)
+    }
+
+    fn walk(
+        &self,
+        parent_id: i64,
+        per_page: i8,
+        file_type: Option<&str>,
+        folders: &[String],
+        entries: &mut Vec<Entry>,
+    ) -> Result<()> {
+        let inside = |folder: &File| {
+            let mut path = folders.to_vec();
+            path.push(folder.name.clone());
+            path
+        };
         if let Some(ft) = file_type {
             // Fetch + recurse into subfolders.
-            let folders = self.fetch_files_page(parent_id, per_page, Some("FOLDER"))?;
-            for folder in folders {
-                let sub = self.list_files(folder.id, per_page, Some(ft))?;
-                files.extend(sub);
+            for folder in self.fetch_files_page(parent_id, per_page, Some("FOLDER"))? {
+                self.walk(folder.id, per_page, Some(ft), &inside(&folder), entries)?;
             }
             // Fetch the requested type.
-            let matched = self.fetch_files_page(parent_id, per_page, Some(ft))?;
-            files.extend(matched);
+            for file in self.fetch_files_page(parent_id, per_page, Some(ft))? {
+                entries.push(Entry {
+                    folders: folders.to_vec(),
+                    file,
+                });
+            }
         } else {
             // Unfiltered: one call, recurse on FOLDER inline, return everything else.
-            let page = self.fetch_files_page(parent_id, per_page, None)?;
-            for file in page {
+            for file in self.fetch_files_page(parent_id, per_page, None)? {
                 if file.file_type == "FOLDER" {
-                    let sub = self.list_files(file.id, per_page, None)?;
-                    files.extend(sub);
+                    self.walk(file.id, per_page, None, &inside(&file), entries)?;
                 } else {
-                    files.push(file);
+                    entries.push(Entry {
+                        folders: folders.to_vec(),
+                        file,
+                    });
                 }
             }
         }
-
-        Ok(files)
+        Ok(())
     }
 
     /// Fetch one page of files from put.io for a given `parent_id`, optionally
@@ -199,6 +274,35 @@ impl Client {
                 api_error_message(response, status)
             )
         }
+    }
+
+    /// The names of the folders from put.io's top level down to `folder_id`,
+    /// outermost first, `folder_id`'s own name last. Empty for the top level.
+    pub fn folder_path(&self, folder_id: i64) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut id = folder_id;
+        while id != 0 {
+            // put.io folders are not nested this deep; a loop means a bad reply.
+            if names.len() > 256 {
+                bail!("put.io folder {} seems to be inside itself", folder_id);
+            }
+            let url = format!("https://api.put.io/v2/files/{}", id);
+            debug!("Fetching file info for file_id={}", id);
+            let response = send_with_retry(self.get(&url)?)?;
+            let status = response.status();
+            if !status.is_success() {
+                bail!(
+                    "Error fetching put.io folder {}: {}",
+                    id,
+                    api_error_message(response, status)
+                );
+            }
+            let info: FileInfo = response.json()?;
+            names.push(info.file.name);
+            id = info.file.parent_id.unwrap_or(0);
+        }
+        names.reverse();
+        Ok(names)
     }
 
     /// The download URL for `file_id`.
@@ -447,6 +551,14 @@ mod tests {
         let files: Files = serde_json::from_str(json).unwrap();
         assert!(files.files.is_empty());
         assert_eq!(files.status, "OK");
+    }
+
+    #[test]
+    fn file_type_from_api_name_ignores_case_and_refuses_folder() {
+        assert_eq!(FileType::from_api_name("video"), Some(FileType::Video));
+        assert_eq!(FileType::from_api_name("ARCHIVE"), Some(FileType::Archive));
+        assert_eq!(FileType::from_api_name("FOLDER"), None);
+        assert_eq!(FileType::from_api_name("VIDEOS"), None);
     }
 
     #[test]
