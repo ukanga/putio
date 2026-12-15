@@ -158,6 +158,54 @@ How it behaves:
   if any failed.
 - `--per-page` is `per_page` here, and defaults to 10.
 
+## Schedule
+
+On a Mac, `putio schedule` runs `putio sync` on its own, with no plist to edit:
+
+```sh
+putio schedule install            # now, then every hour from login on
+putio schedule install --every 2h # or 30m, 90m, ...; again to change it
+putio schedule status             # is it on, how did the last run go
+putio schedule remove             # stop
+```
+
+`install` checks first that the configuration loads, that rclone is found and
+that the token is stored where a scheduled run can read it: a token file, the
+keychain (`putio --login`), or `--token-file` / `--token-command` given before
+`schedule`, which the scheduled run reuses. A token only in `$PUTIO_TOKEN` is
+refused, since a scheduled run does not see your shell's environment.
+
+It installs a launchd LaunchAgent, `~/Library/LaunchAgents/putio.sync.plist`:
+
+- Each run is wrapped in `caffeinate -i`, so the Mac does not fall asleep
+  mid-download. Closing the lid still puts it to sleep; the next run picks up.
+- A run is never started while the previous one is still going, and runs
+  missed while the Mac slept become one run when it wakes.
+- Output goes to `~/Library/Logs/putio/sync.log`, which Console shows.
+
+On Linux, use a systemd user timer instead:
+
+```ini
+# ~/.config/systemd/user/putio.service
+[Service]
+Type=oneshot
+Environment=RUST_LOG=info
+ExecStart=%h/.local/bin/putio sync
+
+# ~/.config/systemd/user/putio.timer
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl --user enable --now putio.timer
+```
+
 ## Usage
 
 **List download URLs for every file in a folder:**

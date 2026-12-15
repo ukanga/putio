@@ -4,6 +4,7 @@
 use crate::api::{Client, FileType};
 use crate::config::{self, SyncConfig};
 use crate::rclone::Rclone;
+use crate::schedule::{self, Job};
 use crate::sync::{self, CleanupOptions, DownloadOptions};
 use crate::token::{self, Token};
 use anyhow::{anyhow, bail, Context, Result};
@@ -92,6 +93,29 @@ pub enum Command {
         #[arg(long, env = "PUTIO_CONFIG", value_name = "PATH")]
         config: Option<PathBuf>,
     },
+    /// Run `putio sync` on its own every so often (macOS)
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+}
+
+/// What `putio schedule` does.
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum ScheduleAction {
+    /// Run `putio sync` now, then every so often, from login on
+    Install {
+        /// How often, e.g. 30m, 1h, 2h
+        #[arg(long, default_value = "1h", value_parser = schedule::parse_interval)]
+        every: u64,
+        /// Configuration file [default: ~/.config/putio/config.toml]
+        #[arg(long, env = "PUTIO_CONFIG", value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+    /// Stop running `putio sync` on its own
+    Remove,
+    /// Show whether `putio sync` runs on its own, and how the last run went
+    Status,
 }
 
 impl Config {
@@ -137,16 +161,15 @@ pub fn run(mut config: Config) -> Result<()> {
         return token::logout();
     }
 
-    if let Some(Command::Sync { config: path }) = config.command.take() {
-        let path = match path {
-            Some(path) => path,
-            None => config::default_path()
-                .ok_or_else(|| anyhow!("cannot find a configuration file: $HOME is not set"))?,
-        };
-        let sync_config = SyncConfig::load(&path)?;
-        config.ensure_token()?;
-        let rclone = Rclone::new(&sync_config.rclone, &config.oauth_token)?;
-        return run_sync(&Client::new(&config.oauth_token), &rclone, &sync_config);
+    match config.command.take() {
+        Some(Command::Sync { config: path }) => {
+            let sync_config = SyncConfig::load(&config_path(path)?)?;
+            config.ensure_token()?;
+            let rclone = Rclone::new(&sync_config.rclone, &config.oauth_token)?;
+            return run_sync(&Client::new(&config.oauth_token), &rclone, &sync_config);
+        }
+        Some(Command::Schedule { action }) => return run_schedule(&config, action),
+        None => {}
     }
 
     config.ensure_token()?;
@@ -174,6 +197,132 @@ pub fn run(mut config: Config) -> Result<()> {
             &mut io::stdout().lock(),
         )
     }
+}
+
+/// The configuration file to use: the one given, else the default.
+fn config_path(path: Option<PathBuf>) -> Result<PathBuf> {
+    match path {
+        Some(path) => Ok(path),
+        None => config::default_path()
+            .ok_or_else(|| anyhow!("cannot find a configuration file: $HOME is not set")),
+    }
+}
+
+/// `putio schedule`.
+fn run_schedule(config: &Config, action: ScheduleAction) -> Result<()> {
+    match action {
+        ScheduleAction::Install {
+            every,
+            config: path,
+        } => {
+            let job = schedule_job(config, path, every)?;
+            schedule::install(&job)?;
+            println!(
+                "putio sync will run every {}, starting now.",
+                schedule::describe_interval(job.interval_secs)
+            );
+            println!("Its log is {} (open it with Console).", job.log.display());
+            println!("To stop it: putio schedule remove");
+        }
+        ScheduleAction::Remove => {
+            if schedule::remove()? {
+                println!("Removed: putio sync no longer runs on its own.");
+            } else {
+                println!("Nothing to remove: putio sync was not scheduled.");
+            }
+        }
+        ScheduleAction::Status => {
+            let status = schedule::status()?;
+            if !status.installed && !status.loaded {
+                println!("putio sync is not scheduled. Start with: putio schedule install");
+                return Ok(());
+            }
+            match status.interval_secs {
+                Some(secs) => println!(
+                    "putio sync is scheduled every {}.",
+                    schedule::describe_interval(secs)
+                ),
+                None => println!("putio sync is scheduled."),
+            }
+            if !status.loaded {
+                println!("It is not loaded; run `putio schedule install` again.");
+            } else if status.running {
+                println!("It is running now.");
+            }
+            match status.last_exit.as_deref() {
+                Some("0") => println!("The last run succeeded."),
+                Some(code) if code.starts_with("(never") => println!("It has not run yet."),
+                Some(code) => println!("The last run failed (exit code {}).", code),
+                None => {}
+            }
+            let log = schedule::log_path()?;
+            let tail = schedule::tail(&log, 10);
+            if !tail.is_empty() {
+                println!("\nThe end of {}:", log.display());
+                for line in tail {
+                    println!("  {}", line);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The launchd job for `putio schedule install`, after checking that a run
+/// started by launchd would find everything it needs.
+fn schedule_job(config: &Config, path: Option<PathBuf>, every: u64) -> Result<Job> {
+    let path = config_path(path)?;
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("no configuration at {}", path.display()))?;
+    let sync_config = SyncConfig::load(&path)?;
+
+    // launchd starts the job with none of this shell's environment, so the
+    // token has to come from a flag or from where it is stored.
+    let (token, token_args) = if let Some(command) = &config.token_command {
+        let token = token::resolve(Some(command), None)?;
+        (token, vec!["--token-command".to_string(), command.clone()])
+    } else if let Some(file) = &config.token_file {
+        let file = file
+            .canonicalize()
+            .with_context(|| format!("no token file at {}", file.display()))?;
+        let token = token::resolve(None, Some(&file))?;
+        (
+            token,
+            vec!["--token-file".to_string(), file.display().to_string()],
+        )
+    } else {
+        let token = token::resolve_stored().map_err(|e| {
+            if std::env::var_os("PUTIO_TOKEN").is_some() {
+                anyhow!(
+                    "the token is only in $PUTIO_TOKEN, which a scheduled run cannot see. \
+                     Store it first (putio --login, or a token file), then try again.\n\n{:#}",
+                    e
+                )
+            } else {
+                e
+            }
+        })?;
+        (token, Vec::new())
+    };
+    // Fails now, not at 3am, if rclone is missing.
+    Rclone::new(&sync_config.rclone, &token)?;
+
+    // As invoked, not with symlinks resolved: Homebrew's bin/putio links into
+    // a versioned folder that the next upgrade deletes.
+    let program = std::env::current_exe().context("finding the putio program")?;
+    let program = if program.is_absolute() {
+        program
+    } else {
+        std::env::current_dir()?.join(program)
+    };
+    Ok(Job {
+        program,
+        token_args,
+        config: path,
+        interval_secs: every,
+        log: schedule::log_path()?,
+    })
 }
 
 /// `putio sync`: every folder in turn. A folder that fails is reported and
@@ -497,6 +646,44 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(config.file_type, Some(FileType::Video));
         Ok(())
+    }
+
+    #[test]
+    fn schedule_install_defaults_to_hourly() {
+        let config = Config::try_parse_from(["putio", "schedule", "install"]).expect("parse");
+        match config.command {
+            Some(Command::Schedule {
+                action: ScheduleAction::Install { every, .. },
+            }) => assert_eq!(every, 3600),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn schedule_install_takes_an_interval_and_refuses_a_short_one() {
+        let config = Config::try_parse_from(["putio", "schedule", "install", "--every", "30m"])
+            .expect("parse");
+        assert!(matches!(
+            config.command,
+            Some(Command::Schedule {
+                action: ScheduleAction::Install { every: 1800, .. }
+            })
+        ));
+        assert!(Config::try_parse_from(["putio", "schedule", "install", "--every", "1m"]).is_err());
+    }
+
+    #[test]
+    fn schedule_remove_and_status_parse() {
+        for (arg, action) in [
+            ("remove", ScheduleAction::Remove),
+            ("status", ScheduleAction::Status),
+        ] {
+            let config = Config::try_parse_from(["putio", "schedule", arg]).expect("parse");
+            match config.command {
+                Some(Command::Schedule { action: got }) => assert_eq!(got, action),
+                other => panic!("{:?}", other),
+            }
+        }
     }
 
     #[test]
