@@ -173,7 +173,9 @@ fn check_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn default_token_path() -> Option<PathBuf> {
+/// `$XDG_CONFIG_HOME/putio`, else `~/.config/putio`: where the token file and
+/// the sync configuration live.
+pub(crate) fn config_dir() -> Option<PathBuf> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -182,7 +184,11 @@ fn default_token_path() -> Option<PathBuf> {
                 .filter(|value| !value.is_empty())
                 .map(|home| PathBuf::from(home).join(".config"))
         })?;
-    Some(config_home.join("putio").join("token"))
+    Some(config_home.join("putio"))
+}
+
+fn default_token_path() -> Option<PathBuf> {
+    Some(config_dir()?.join("token"))
 }
 
 /// `pass` and friends print the secret on the first line and notes after it.

@@ -1,15 +1,21 @@
-//! Mirroring a put.io folder to a local directory: list what is still to
-//! download, promote what has arrived, and clean up unwanted file types.
+//! Mirroring a put.io folder to a local directory.
+//!
+//! Two ways in: [`sync_folder`] downloads with rclone and is what `putio sync`
+//! runs; [`download`] prints URLs for another downloader (aria2c) and promotes
+//! what it finds already on disk, which is what `putio <folder-id>` runs.
 //!
 //! Takes plain options rather than the command line's `Config`, so it can be
 //! driven by something other than `putio`'s arguments.
 
-use crate::api::{Client, File, FileType};
-use anyhow::{Context, Result};
-use log::{debug, warn};
+use crate::api::{Client, Entry, File, FileType};
+use crate::config::{FolderConfig, Layout};
+use crate::rclone::{self, Rclone};
+use anyhow::{bail, Context, Result};
+use log::{debug, info, warn};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Options for [`download`].
 #[derive(Debug, Clone)]
@@ -90,6 +96,261 @@ pub fn download(
     }
 
     Ok(())
+}
+
+/// What [`sync_folder`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Files moved into the destination this run.
+    pub delivered: Vec<PathBuf>,
+    /// The destination was missing, so nothing was done.
+    pub destination_missing: bool,
+}
+
+/// Bring `folder` down: download each file into the staging directory, delete
+/// it from put.io, move it into the destination, then delete the
+/// `delete_types` from put.io. Each delivered path is written to `out`.
+///
+/// put.io's copy is deleted before the move, not after. A failed delete then
+/// leaves a finished file in staging, which the next run delivers without
+/// downloading it again. The other order would leave it in the destination,
+/// where whatever picks files up may already have taken it away, and the next
+/// run would download it a second time.
+pub fn sync_folder(
+    client: &Client,
+    rclone: &Rclone,
+    folder: &FolderConfig,
+    out: &mut impl Write,
+) -> Result<SyncReport> {
+    let mut report = SyncReport::default();
+    if !folder.destination.is_dir() {
+        // Most often an unplugged drive. Creating the directory would fill
+        // the disk underneath its mount point.
+        warn!(
+            "{}: destination {} does not exist; skipping. Is the drive connected?",
+            folder.label(),
+            folder.destination.display()
+        );
+        report.destination_missing = true;
+        return Ok(report);
+    }
+    let staging = folder.staging_dir();
+    fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
+
+    let file_type = folder.file_type.map(FileType::as_str);
+    let entries = client.list_tree(folder.putio_id, folder.per_page, file_type)?;
+    debug!("{}: {} files on put.io", folder.label(), entries.len());
+    let root = client.folder_path(folder.putio_id)?;
+    let remotes = remote_paths(&root, &entries);
+    let mut downloaded: u32 = 0;
+
+    for (entry, remote) in entries.iter().zip(remotes) {
+        let file = &entry.file;
+        let target = match target_path(&folder.destination, folder.layout, entry) {
+            Ok(target) => target,
+            Err(e) => {
+                warn!("{}: skipping {}: {:#}", folder.label(), file.name, e);
+                continue;
+            }
+        };
+        let size = u64::try_from(file.size)
+            .with_context(|| format!("put.io gave {} a size of {}", file.name, file.size))?;
+
+        if let Some(existing) = file_len(&target)? {
+            if existing == size {
+                // Delivered before, but put.io kept its copy.
+                info!(
+                    "{} is already in place; deleting it from put.io",
+                    target.display()
+                );
+                client.delete(file.id)?;
+                delete_parent_if_empty(client, file, folder.putio_id, folder.per_page)?;
+            } else {
+                warn!(
+                    "{}: {} already exists and is a different size ({} bytes, put.io has {}); \
+                     leaving both alone",
+                    folder.label(),
+                    target.display(),
+                    existing,
+                    size
+                );
+            }
+            continue;
+        }
+
+        let staged = staging.join(format!("{}.part", file.id));
+        if file_len(&staged)? != Some(size) {
+            if folder.max_per_run.is_some_and(|max| downloaded >= max) {
+                debug!(
+                    "{}: max_per_run reached, leaving {}",
+                    folder.label(),
+                    file.name
+                );
+                continue;
+            }
+            let remote = match remote {
+                Ok(remote) => remote,
+                Err(e) => {
+                    warn!("{}: skipping {}: {:#}", folder.label(), file.name, e);
+                    continue;
+                }
+            };
+            remove_partials(&staging, file.id)?;
+            info!("Downloading {} ({} bytes)", file.name, size);
+            rclone.copy(&remote, &staged)?;
+            downloaded += 1;
+            // rclone has checked put.io's checksum; this catches it having
+            // found a different file by the same path.
+            let got = file_len(&staged)?;
+            if got != Some(size) {
+                bail!(
+                    "{}: rclone finished but {} is {} bytes, not {}; put.io's copy is kept",
+                    file.name,
+                    staged.display(),
+                    got.map_or("missing".to_string(), |n| n.to_string()),
+                    size
+                );
+            }
+        }
+
+        // Strict, as in `download`: see this function's documentation.
+        client.delete(file.id)?;
+        delete_parent_if_empty(client, file, folder.putio_id, folder.per_page)?;
+        deliver(&staged, &target)?;
+        info!("Delivered {}", target.display());
+        writeln!(out, "{}", target.display())?;
+        report.delivered.push(target);
+    }
+
+    if !folder.delete_types.is_empty() {
+        cleanup(
+            client,
+            &CleanupOptions {
+                parent_id: folder.putio_id,
+                per_page: folder.per_page,
+                delete_types: folder.delete_types.clone(),
+            },
+        )?;
+    }
+    Ok(report)
+}
+
+/// The path rclone reaches each entry by, under the folder at `root`.
+///
+/// rclone finds files by name, and put.io allows two files of one name in a
+/// folder. Such a path could fetch the wrong one, so both are refused.
+fn remote_paths(root: &[String], entries: &[Entry]) -> Vec<Result<String>> {
+    let paths: Vec<Result<String>> = entries
+        .iter()
+        .map(|entry| {
+            let parts = root
+                .iter()
+                .chain(&entry.folders)
+                .map(String::as_str)
+                .chain([entry.file.name.as_str()]);
+            rclone::remote_path(parts)
+        })
+        .collect();
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    for path in paths.iter().flatten() {
+        *seen.entry(path.as_str()).or_default() += 1;
+    }
+    let duplicated: Vec<String> = seen
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(path, _)| path.to_string())
+        .collect();
+    paths
+        .into_iter()
+        .map(|path| match path {
+            Ok(path) if duplicated.contains(&path) => Err(anyhow::anyhow!(
+                "put.io has more than one file at {}; rename one on put.io",
+                path
+            )),
+            other => other,
+        })
+        .collect()
+}
+
+/// Remove what an interrupted rclone left for file `id`: its temporary
+/// `<id>.part.<suffix>.partial` files.
+fn remove_partials(staging: &Path, id: i64) -> Result<()> {
+    let prefix = format!("{}.part.", id);
+    for item in fs::read_dir(staging).with_context(|| format!("reading {}", staging.display()))? {
+        let path = item?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with(&prefix) && name.ends_with(".partial") {
+            debug!("Removing leftover {}", path.display());
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Where `entry` goes under `destination`.
+///
+/// Names come from put.io, so each is checked to be one plain path component:
+/// a file called `..` must not be written outside the destination.
+fn target_path(destination: &Path, layout: Layout, entry: &Entry) -> Result<PathBuf> {
+    let mut target = destination.to_path_buf();
+    if layout == Layout::Mirror {
+        for folder in &entry.folders {
+            target.push(plain_component(folder)?);
+        }
+    }
+    target.push(plain_component(&entry.file.name)?);
+    Ok(target)
+}
+
+fn plain_component(name: &str) -> Result<&str> {
+    let bad = name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']);
+    if bad {
+        bail!("`{}` is not usable as a file name", name);
+    }
+    Ok(name)
+}
+
+/// The length of the file at `path`, or `None` if there is none.
+fn file_len(path: &Path) -> Result<Option<u64>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Move a finished download from staging to its place, never over a file
+/// that is already there.
+fn deliver(staged: &Path, target: &Path) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    if file_len(target)?.is_some() {
+        bail!(
+            "{} appeared while downloading; the download is kept at {}",
+            target.display(),
+            staged.display()
+        );
+    }
+    fs::rename(staged, target).map_err(|e| {
+        let hint = if e.raw_os_error() == Some(libc_exdev()) {
+            " (staging and destination are on different drives; set `staging` to a \
+             folder on the destination's drive)"
+        } else {
+            ""
+        };
+        anyhow::Error::new(e).context(format!(
+            "moving {} to {}{}; the download is kept there",
+            staged.display(),
+            target.display(),
+            hint
+        ))
+    })
+}
+
+/// `EXDEV`, "cross-device link", on every Unix this builds for.
+fn libc_exdev() -> i32 {
+    18
 }
 
 /// Cleanup step: for each of `options.delete_types`, list matching files on
@@ -233,5 +494,129 @@ mod tests {
     fn list_dir_of_a_missing_directory_is_empty() {
         let dir = TempDir::new("list-dir-missing");
         assert!(list_dir(&dir.0.join("absent")).unwrap().is_empty());
+    }
+
+    fn entry(folders: &[&str], name: &str) -> Entry {
+        Entry {
+            folders: folders.iter().map(|f| f.to_string()).collect(),
+            file: File {
+                content_type: String::new(),
+                file_type: "VIDEO".to_string(),
+                id: 1,
+                name: name.to_string(),
+                parent_id: 0,
+                size: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn flat_puts_every_file_in_the_destination() {
+        let target = target_path(
+            Path::new("/dest"),
+            Layout::Flat,
+            &entry(&["Show.S01", "Sub"], "ep.mkv"),
+        )
+        .unwrap();
+        assert_eq!(target, PathBuf::from("/dest/ep.mkv"));
+    }
+
+    #[test]
+    fn mirror_keeps_the_put_io_folders() {
+        let target = target_path(
+            Path::new("/dest"),
+            Layout::Mirror,
+            &entry(&["Show.S01", "Sub"], "ep.mkv"),
+        )
+        .unwrap();
+        assert_eq!(target, PathBuf::from("/dest/Show.S01/Sub/ep.mkv"));
+    }
+
+    #[test]
+    fn a_name_that_climbs_out_of_the_destination_is_refused() {
+        for (folders, name) in [
+            (&[][..], ".."),
+            (&[".."][..], "ep.mkv"),
+            (&["a/b"][..], "ep.mkv"),
+            (&[][..], "../../etc/passwd"),
+            (&[][..], ""),
+        ] {
+            assert!(
+                target_path(Path::new("/dest"), Layout::Mirror, &entry(folders, name)).is_err(),
+                "{:?} {:?}",
+                folders,
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn remote_paths_start_at_put_io_top_level() {
+        let root = vec!["TV".to_string()];
+        let entries = [entry(&["Show S01"], "ep1.mkv"), entry(&[], "ep2.mkv")];
+        let paths: Vec<String> = remote_paths(&root, &entries)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(paths, ["TV/Show S01/ep1.mkv", "TV/ep2.mkv"]);
+    }
+
+    #[test]
+    fn remote_paths_refuse_names_put_io_holds_twice() {
+        let root = vec!["TV".to_string()];
+        let entries = [
+            entry(&[], "ep.mkv"),
+            entry(&[], "ep.mkv"),
+            entry(&[], "other.mkv"),
+            entry(&[], "a\\b.mkv"),
+        ];
+        let paths = remote_paths(&root, &entries);
+        assert!(paths[0].is_err());
+        assert!(paths[1].is_err());
+        assert_eq!(paths[2].as_deref().unwrap(), "TV/other.mkv");
+        assert!(paths[3].is_err());
+    }
+
+    #[test]
+    fn remove_partials_only_touches_that_files_leftovers() {
+        let dir = TempDir::new("partials");
+        for name in [
+            "7.part.abc123.partial",
+            "7.part",
+            "70.part.x.partial",
+            "8.part.y.partial",
+        ] {
+            fs::write(dir.0.join(name), b"").unwrap();
+        }
+        remove_partials(&dir.0, 7).unwrap();
+        let mut left: Vec<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["7.part", "70.part.x.partial", "8.part.y.partial"]);
+    }
+
+    #[test]
+    fn deliver_moves_the_file_into_new_folders() {
+        let dir = TempDir::new("deliver");
+        let staged = dir.0.join("1.part");
+        fs::write(&staged, b"video").unwrap();
+        let target = dir.0.join("Show").join("ep.mkv");
+        deliver(&staged, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"video");
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn deliver_never_overwrites() {
+        let dir = TempDir::new("deliver-exists");
+        let staged = dir.0.join("1.part");
+        let target = dir.0.join("ep.mkv");
+        fs::write(&staged, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        assert!(deliver(&staged, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read(&staged).unwrap(), b"new");
     }
 }

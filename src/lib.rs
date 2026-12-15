@@ -3,11 +3,15 @@
 //! - [`api`]: the put.io HTTP API, with no knowledge of the command line or
 //!   the local filesystem.
 //! - [`sync`]: mirroring a put.io folder to a local directory.
+//! - [`config`]: the `putio sync` configuration file.
+//! - [`rclone`]: downloading put.io files with rclone.
 //! - [`cli`]: the `putio` command line.
 //! - `token`: finding the put.io token, and holding it without leaking it.
 
 pub mod api;
 pub mod cli;
+pub mod config;
+pub mod rclone;
 pub mod sync;
 mod token;
 

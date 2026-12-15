@@ -2,11 +2,14 @@
 //! arguments into calls on [`crate::sync`].
 
 use crate::api::{Client, FileType};
+use crate::config::{self, SyncConfig};
+use crate::rclone::Rclone;
 use crate::sync::{self, CleanupOptions, DownloadOptions};
 use crate::token::{self, Token};
-use anyhow::Result;
+use anyhow::{anyhow, bail, Context, Result};
 use clap::builder::PossibleValue;
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
+use log::error;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -29,7 +32,12 @@ impl ValueEnum for FileType {
 // long_about = None keeps the rustdoc above out of --help, which is written for
 // someone running the binary, not reading the crate.
 #[command(about = "List, download, and clean up files on put.io", long_about = None)]
+// `putio sync` needs no folder id: the configuration file names the folders.
+#[command(subcommand_negates_reqs = true)]
 pub struct Config {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Parent folder ID on put.io
     #[arg(required_unless_present_any = ["login", "logout"])]
     pub parent_id: Option<i64>,
@@ -72,6 +80,18 @@ pub struct Config {
 
     #[arg(skip)]
     pub oauth_token: Token,
+}
+
+/// Subcommands. With none, `putio <folder-id>` prints download URLs.
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Download every folder in the configuration file, deliver finished
+    /// files to their destinations and delete them from put.io
+    Sync {
+        /// Configuration file [default: ~/.config/putio/config.toml]
+        #[arg(long, env = "PUTIO_CONFIG", value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
 }
 
 impl Config {
@@ -117,6 +137,18 @@ pub fn run(mut config: Config) -> Result<()> {
         return token::logout();
     }
 
+    if let Some(Command::Sync { config: path }) = config.command.take() {
+        let path = match path {
+            Some(path) => path,
+            None => config::default_path()
+                .ok_or_else(|| anyhow!("cannot find a configuration file: $HOME is not set"))?,
+        };
+        let sync_config = SyncConfig::load(&path)?;
+        config.ensure_token()?;
+        let rclone = Rclone::new(&sync_config.rclone, &config.oauth_token)?;
+        return run_sync(&Client::new(&config.oauth_token), &rclone, &sync_config);
+    }
+
     config.ensure_token()?;
     let client = Client::new(&config.oauth_token);
     let parent_id = config.folder_id();
@@ -142,6 +174,25 @@ pub fn run(mut config: Config) -> Result<()> {
             &mut io::stdout().lock(),
         )
     }
+}
+
+/// `putio sync`: every folder in turn. A folder that fails is reported and
+/// the rest still run; the command fails if any did.
+fn run_sync(client: &Client, rclone: &Rclone, sync_config: &SyncConfig) -> Result<()> {
+    let mut out = io::stdout().lock();
+    let mut failed = Vec::new();
+    for folder in &sync_config.folders {
+        if let Err(e) =
+            sync::sync_folder(client, rclone, folder, &mut out).with_context(|| folder.label())
+        {
+            error!("{:#}", e);
+            failed.push(folder.label());
+        }
+    }
+    if !failed.is_empty() {
+        bail!("sync failed for {}", failed.join(", "));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -446,6 +497,45 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(config.file_type, Some(FileType::Video));
         Ok(())
+    }
+
+    #[test]
+    fn sync_needs_no_folder_id() {
+        let config = Config::try_parse_from(["putio", "sync"]).expect("parse");
+        assert!(matches!(
+            config.command,
+            Some(Command::Sync { config: None })
+        ));
+        assert_eq!(config.parent_id, None);
+    }
+
+    #[test]
+    fn sync_takes_a_config_path_and_the_token_flags() {
+        let config = Config::try_parse_from([
+            "putio",
+            "--token-file",
+            "/run/putio-token",
+            "sync",
+            "--config",
+            "/etc/putio.toml",
+        ])
+        .expect("parse");
+        assert_eq!(config.token_file, Some(PathBuf::from("/run/putio-token")));
+        match config.command {
+            Some(Command::Sync { config }) => {
+                assert_eq!(config, Some(PathBuf::from("/etc/putio.toml")))
+            }
+            other => panic!("{:?}", other),
+        }
+    }
+
+    /// The old form keeps working for scripts like the server's.
+    #[test]
+    fn a_folder_id_is_still_not_a_subcommand() {
+        let config =
+            Config::try_parse_from(["putio", "123456789", "--max-display", "1"]).expect("parse");
+        assert!(config.command.is_none());
+        assert_eq!(config.parent_id, Some(123456789));
     }
 
     /// Every type the API knows is accepted under its API name.
