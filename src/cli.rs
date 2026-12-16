@@ -3,9 +3,10 @@
 
 use crate::api::{Client, FileType};
 use crate::config::{self, SyncConfig};
+use crate::notify::Notifier;
 use crate::rclone::Rclone;
 use crate::schedule::{self, Job};
-use crate::sync::{self, CleanupOptions, DownloadOptions};
+use crate::sync::{self, CleanupOptions, DownloadOptions, SyncReport};
 use crate::token::{self, Token};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::builder::PossibleValue;
@@ -326,16 +327,37 @@ fn schedule_job(config: &Config, path: Option<PathBuf>, every: u64) -> Result<Jo
 }
 
 /// `putio sync`: every folder in turn. A folder that fails is reported and
-/// the rest still run; the command fails if any did.
+/// the rest still run; the command fails if any did. After each folder, its
+/// `after` command runs for what it delivered, even if it then failed.
 fn run_sync(client: &Client, rclone: &Rclone, sync_config: &SyncConfig) -> Result<()> {
     let mut out = io::stdout().lock();
+    let notifier = Notifier::new(sync_config.notify);
     let mut failed = Vec::new();
     for folder in &sync_config.folders {
-        if let Err(e) =
-            sync::sync_folder(client, rclone, folder, &mut out).with_context(|| folder.label())
-        {
-            error!("{:#}", e);
-            failed.push(folder.label());
+        let label = folder.label();
+        let key = folder.putio_id.to_string();
+        let mut report = SyncReport::default();
+        let synced = sync::sync_folder(client, rclone, folder, &mut out, &mut report);
+        notifier.destination(
+            &key,
+            &label,
+            &folder.destination,
+            report.destination_missing,
+        );
+        notifier.delivered(&label, &report.delivered);
+        let after = sync::run_after(folder, &report.delivered);
+
+        let errors: Vec<String> = [synced.err(), after.err()]
+            .into_iter()
+            .flatten()
+            .map(|e| format!("{:#}", e))
+            .collect();
+        for e in &errors {
+            error!("{}: {}", label, e);
+        }
+        notifier.outcome(&key, &label, errors.first().map(String::as_str));
+        if !errors.is_empty() {
+            failed.push(label);
         }
     }
     if !failed.is_empty() {

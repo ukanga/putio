@@ -107,6 +107,8 @@ The configuration lives beside the token, at `~/.config/putio/config.toml` (or
 `$XDG_CONFIG_HOME/putio/config.toml`, or `--config PATH`, or `$PUTIO_CONFIG`):
 
 ```toml
+notify = true                           # macOS notifications; the default
+
 [[folder]]
 name = "TV Shows"                       # for logs; optional
 putio_id = 123456789                    # app.put.io/files/<id>
@@ -120,6 +122,7 @@ name = "Movies"
 putio_id = 987654321
 destination = "~/Movies/put.io"
 layout = "mirror"                       # keep put.io's subfolders; default "flat"
+after = "/usr/local/bin/rescan-movies"  # optional; see below
 
 [rclone]                                # optional
 path = "/usr/bin/rclone"                # found automatically when absent
@@ -154,6 +157,16 @@ How it behaves:
 - **Nothing is overwritten.** A file already at the destination with put.io's
   size counts as delivered and put.io's copy is deleted; one with a different
   size is left alone, with a warning.
+- **`after` runs a command of yours** once a run has delivered files into that
+  folder, for example to tell a media server to rescan. It runs with `sh -c`,
+  gets the delivered paths as `"$@"`, and `PUTIO_FOLDER` and
+  `PUTIO_DESTINATION` in its environment. If it fails, the folder counts as
+  failed; the files stay delivered.
+- **On a Mac, notifications** say when files arrive, when a folder's sync
+  fails, and when a destination is missing (most often an unplugged drive).
+  A failure or a missing drive is announced once, not on every run while it
+  lasts, and again only after it has cleared. Set `notify = false` at the top
+  of the file to turn them off.
 - **One folder failing does not stop the others**; the command exits non-zero
   if any failed.
 - `--per-page` is `per_page` here, and defaults to 10.

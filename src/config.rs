@@ -2,6 +2,9 @@
 //! and where to.
 //!
 //! ```toml
+//! notify = true                     # macOS notifications; the default.
+//!                                   # Top-level keys go before any [table].
+//!
 //! [[folder]]
 //! name = "TV Shows"                 # a label for logs; optional
 //! putio_id = 123456789              # app.put.io/files/<id>
@@ -11,6 +14,7 @@
 //! file_type = "VIDEO"               # only bring down this type; optional
 //! max_per_run = 1                   # optional; unlimited when absent
 //! delete_types = ["ARCHIVE", "IMAGE", "TEXT", "FILE"]
+//! after = "~/bin/rescan \"$@\""     # optional; run after files are delivered
 //!
 //! [rclone]                          # optional
 //! path = "/opt/homebrew/bin/rclone" # found automatically when absent
@@ -31,6 +35,14 @@ pub struct SyncConfig {
     pub folders: Vec<FolderConfig>,
     #[serde(default)]
     pub rclone: RcloneConfig,
+    /// Show a desktop notification when files arrive, a run fails, or a
+    /// destination goes missing. macOS only; ignored elsewhere.
+    #[serde(default = "default_notify")]
+    pub notify: bool,
+}
+
+fn default_notify() -> bool {
+    true
 }
 
 /// How rclone, which does the downloading, is run.
@@ -88,6 +100,10 @@ pub struct FolderConfig {
     /// File types to delete from this folder on put.io after the downloads.
     #[serde(default)]
     pub delete_types: Vec<FileType>,
+    /// A shell command run once after a run that delivered files into this
+    /// folder's destination, with their paths as `"$@"`; for example, to tell
+    /// a media server to rescan. putio knows nothing about what it does.
+    pub after: Option<String>,
 }
 
 impl FolderConfig {
@@ -239,6 +255,30 @@ mod tests {
         assert_eq!(config.rclone, RcloneConfig::default());
         assert_eq!(config.rclone.path, None);
         assert_eq!(config.rclone.streams, 10);
+    }
+
+    #[test]
+    fn notify_defaults_on_and_after_off() {
+        let config = SyncConfig::parse(FULL).unwrap();
+        assert!(config.notify);
+        assert_eq!(config.folders[0].after, None);
+    }
+
+    #[test]
+    fn notify_and_after_can_be_set() {
+        let text = format!("notify = false\n{}after = \"rescan \\\"$@\\\"\"\n", FULL);
+        let config = SyncConfig::parse(&text).unwrap();
+        assert!(!config.notify);
+        assert_eq!(config.folders[1].after.as_deref(), Some("rescan \"$@\""));
+    }
+
+    /// TOML puts a key written after `[[folder]]` into that folder, so a
+    /// misplaced `notify` must be an error, not silently ignored.
+    #[test]
+    fn notify_inside_a_folder_is_an_error() {
+        let text = format!("{}notify = false\n", FULL);
+        let err = SyncConfig::parse(&text).unwrap_err();
+        assert!(format!("{:#}", err).contains("notify"), "{:#}", err);
     }
 
     #[test]
