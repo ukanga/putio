@@ -164,9 +164,11 @@ How it behaves:
   failed; the files stay delivered.
 - **On a Mac, notifications** say when files arrive, when a folder's sync
   fails, and when a destination is missing (most often an unplugged drive).
-  A failure or a missing drive is announced once, not on every run while it
-  lasts, and again only after it has cleared. Set `notify = false` at the top
-  of the file to turn them off.
+  Common failures are put in plain words: put.io refusing the login, no
+  internet, put.io having trouble, a full disk, rclone not installed. The log
+  keeps the full error. A failure or a missing drive is announced once, not on
+  every run while it lasts, and again if the reason changes or after it has
+  cleared. Set `notify = false` at the top of the file to turn them off.
 - **One folder failing does not stop the others**; the command exits non-zero
   if any failed.
 - `--per-page` is `per_page` here, and defaults to 10.

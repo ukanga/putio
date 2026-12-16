@@ -14,6 +14,7 @@ pub mod api;
 pub mod cli;
 pub mod config;
 pub mod notify;
+pub mod problem;
 pub mod rclone;
 pub mod schedule;
 pub mod sync;

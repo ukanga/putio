@@ -3,6 +3,7 @@
 //! put.io tokens do not expire and the v2 API exposes no scoping, so the token
 //! is a full-account credential.
 
+use crate::problem::{Kind, Problem};
 use anyhow::{bail, Context, Result};
 use log::debug;
 use std::fmt;
@@ -85,7 +86,7 @@ pub fn resolve_stored() -> Result<Token> {
     if let Some(token) = from_keyring() {
         return Ok(token);
     }
-    bail!("{}", no_token_help())
+    Err(Problem::new(Kind::NoLogin, no_token_help()).into())
 }
 
 fn no_token_help() -> String {

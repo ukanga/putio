@@ -3,6 +3,7 @@
 //! Knows nothing about the command line or the local filesystem, so the same
 //! client serves `putio` today and whatever drives it later.
 
+use crate::problem::Problem;
 use anyhow::{anyhow, bail, Context, Result};
 use log::debug;
 use serde::{Deserialize, Serialize};
@@ -268,11 +269,12 @@ impl Client {
                 "files_list failed for parent_id={}: HTTP {}",
                 parent_id, status
             );
-            bail!(
+            let detail = format!(
                 "Error listing files for parent_id={}: {}",
                 parent_id,
                 api_error_message(response, status)
-            )
+            );
+            Err(Problem::from_status(status, detail))
         }
     }
 
@@ -291,11 +293,12 @@ impl Client {
             let response = send_with_retry(self.get(&url)?)?;
             let status = response.status();
             if !status.is_success() {
-                bail!(
+                let detail = format!(
                     "Error fetching put.io folder {}: {}",
                     id,
                     api_error_message(response, status)
                 );
+                return Err(Problem::from_status(status, detail));
             }
             let info: FileInfo = response.json()?;
             names.push(info.file.name);
@@ -317,11 +320,12 @@ impl Client {
         } else {
             let status = response.status();
             debug!("file_url failed for file_id={}: HTTP {}", file_id, status);
-            bail!(
+            let detail = format!(
                 "Error fetching download url for file_id={}: {}",
                 file_id,
                 api_error_message(response, status)
-            )
+            );
+            Err(Problem::from_status(status, detail))
         }
     }
 
@@ -444,7 +448,10 @@ fn delete_outcome(
     let error_msg = error
         .and_then(|e| e.error_message)
         .unwrap_or_else(|| format!("HTTP {}", status));
-    bail!("Error deleting file_id={}: {}", file_id, error_msg)
+    Err(Problem::from_status(
+        status,
+        format!("Error deleting file_id={}: {}", file_id, error_msg),
+    ))
 }
 
 /// The `error_message` put.io returned for a failed request, or the status
