@@ -68,6 +68,13 @@ pub fn resolve(command: Option<&str>, file: Option<&Path>) -> Result<Token> {
             return Token::parse(&value, "$PUTIO_TOKEN");
         }
     }
+    resolve_stored()
+}
+
+/// The token from where it is kept for good: the default token file, then the
+/// OS keyring. Unlike [`resolve`], ignores `$PUTIO_TOKEN`, which a job started
+/// by launchd or systemd does not inherit.
+pub fn resolve_stored() -> Result<Token> {
     if let Some(path) = default_token_path() {
         if path.is_file() {
             return from_file(&path);

@@ -12,7 +12,13 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    # macOS too: the keychain, launchd and plist code only builds and runs
+    # there. macos-latest is Apple silicon.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -41,3 +47,48 @@ jobs:
 
       - name: Run tests with the keyring feature
         run: cargo test --locked --features keyring
+
+      # The real thing, as on a user's Mac: install the LaunchAgent, let
+      # launchd run it once, read the result, remove it. The configuration
+      # names a missing destination, so the run never contacts put.io.
+      - name: Smoke-test putio schedule with launchd
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          cargo build --locked
+          putio="$PWD/target/debug/putio"
+          work="$RUNNER_TEMP/schedule"
+          mkdir -p "$work"
+          printf 'not-a-real-token\n' > "$work/token"
+          chmod 600 "$work/token"
+          cat > "$work/config.toml" <<EOF
+          [[folder]]
+          name = "CI"
+          putio_id = 123456789
+          destination = "$work/not-plugged-in"
+
+          [rclone]
+          path = "/usr/bin/true"
+          EOF
+
+          "$putio" --token-file "$work/token" schedule install --every 30m --config "$work/config.toml"
+          trap '"$putio" schedule remove || true' EXIT
+
+          log="$HOME/Library/Logs/putio/sync.log"
+          for _ in $(seq 60); do
+            status="$("$putio" schedule status)"
+            case "$status" in *"The last run succeeded"*) break ;; esac
+            sleep 1
+          done
+          echo "$status"
+          case "$status" in *"scheduled every 30 minutes"*) ;; *) echo "wrong interval"; exit 1 ;; esac
+          case "$status" in *"The last run succeeded"*) ;; *) echo "no successful run"; exit 1 ;; esac
+          grep "does not exist; skipping" "$log"
+
+          "$putio" schedule remove
+          trap - EXIT
+          test ! -e "$HOME/Library/LaunchAgents/putio.sync.plist"
+          if launchctl print "gui/$(id -u)/putio.sync" >/dev/null 2>&1; then
+            echo "still loaded after remove"; exit 1
+          fi
+          case "$("$putio" schedule status)" in *"not scheduled"*) ;; *) echo "status after remove"; exit 1 ;; esac
