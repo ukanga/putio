@@ -5,6 +5,7 @@
 //! - [`sync`]: mirroring a put.io folder to a local directory.
 //! - [`config`]: the `putio sync` configuration file.
 //! - [`rclone`]: downloading put.io files with rclone.
+//! - [`notify`]: desktop notifications from `putio sync`.
 //! - [`schedule`]: running `putio sync` on its own with launchd.
 //! - [`cli`]: the `putio` command line.
 //! - `token`: finding the put.io token, and holding it without leaking it.
@@ -12,6 +13,7 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+pub mod notify;
 pub mod rclone;
 pub mod schedule;
 pub mod sync;

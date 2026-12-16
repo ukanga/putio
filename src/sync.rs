@@ -98,7 +98,8 @@ pub fn download(
     Ok(())
 }
 
-/// What [`sync_folder`] did.
+/// What [`sync_folder`] did. Filled in as it goes, so it is complete up to
+/// the point of a failure too.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
     /// Files moved into the destination this run.
@@ -109,7 +110,8 @@ pub struct SyncReport {
 
 /// Bring `folder` down: download each file into the staging directory, delete
 /// it from put.io, move it into the destination, then delete the
-/// `delete_types` from put.io. Each delivered path is written to `out`.
+/// `delete_types` from put.io. Each delivered path is written to `out` and
+/// recorded in `report`.
 ///
 /// put.io's copy is deleted before the move, not after. A failed delete then
 /// leaves a finished file in staging, which the next run delivers without
@@ -121,8 +123,8 @@ pub fn sync_folder(
     rclone: &Rclone,
     folder: &FolderConfig,
     out: &mut impl Write,
-) -> Result<SyncReport> {
-    let mut report = SyncReport::default();
+    report: &mut SyncReport,
+) -> Result<()> {
     if !folder.destination.is_dir() {
         // Most often an unplugged drive. Creating the directory would fill
         // the disk underneath its mount point.
@@ -132,7 +134,7 @@ pub fn sync_folder(
             folder.destination.display()
         );
         report.destination_missing = true;
-        return Ok(report);
+        return Ok(());
     }
     let staging = folder.staging_dir();
     fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
@@ -232,7 +234,38 @@ pub fn sync_folder(
             },
         )?;
     }
-    Ok(report)
+    Ok(())
+}
+
+/// Run `folder`'s `after` command, if it has one and `delivered` is not
+/// empty: `sh -c` with the delivered paths as `"$@"`, and `PUTIO_FOLDER` and
+/// `PUTIO_DESTINATION` in the environment.
+pub fn run_after(folder: &FolderConfig, delivered: &[PathBuf]) -> Result<()> {
+    let Some(command) = &folder.after else {
+        return Ok(());
+    };
+    if delivered.is_empty() {
+        return Ok(());
+    }
+    info!("{}: running after command", folder.label());
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .arg("putio-after") // $0
+        .args(delivered)
+        .env("PUTIO_FOLDER", folder.label())
+        .env("PUTIO_DESTINATION", &folder.destination)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .with_context(|| format!("running after command `{}`", command))?;
+    if !status.success() {
+        bail!(
+            "after command `{}` failed ({}); the files were delivered",
+            command,
+            status
+        );
+    }
+    Ok(())
 }
 
 /// The path rclone reaches each entry by, under the folder at `root`.
@@ -595,6 +628,53 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["7.part", "70.part.x.partial", "8.part.y.partial"]);
+    }
+
+    fn folder_with_after(after: Option<&str>, destination: &Path) -> FolderConfig {
+        let text = format!(
+            "[[folder]]\nname = \"TV\"\nputio_id = 1\ndestination = \"{}\"\n",
+            destination.display()
+        );
+        let mut config = crate::config::SyncConfig::parse(&text).unwrap();
+        let mut folder = config.folders.remove(0);
+        folder.after = after.map(str::to_string);
+        folder
+    }
+
+    #[test]
+    fn after_gets_the_delivered_paths_and_folder() {
+        let dir = TempDir::new("after");
+        let record = dir.0.join("record");
+        let command = format!(
+            "printf '%s|' \"$PUTIO_FOLDER\" \"$#\" \"$@\" > '{}'",
+            record.display()
+        );
+        let folder = folder_with_after(Some(&command), &dir.0);
+        let delivered = [dir.0.join("a b.mkv"), dir.0.join("c.mkv")];
+        run_after(&folder, &delivered).unwrap();
+        let got = fs::read_to_string(&record).unwrap();
+        assert_eq!(
+            got,
+            format!(
+                "TV|2|{}|{}|",
+                delivered[0].display(),
+                delivered[1].display()
+            )
+        );
+    }
+
+    #[test]
+    fn after_is_skipped_without_deliveries_and_reports_failure() {
+        let dir = TempDir::new("after-fail");
+        let folder = folder_with_after(Some("exit 3"), &dir.0);
+        run_after(&folder, &[]).unwrap();
+        let err = run_after(&folder, &[dir.0.join("a.mkv")]).unwrap_err();
+        assert!(
+            err.to_string().contains("files were delivered"),
+            "{:#}",
+            err
+        );
+        run_after(&folder_with_after(None, &dir.0), &[dir.0.join("a.mkv")]).unwrap();
     }
 
     #[test]
