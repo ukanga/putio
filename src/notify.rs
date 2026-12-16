@@ -5,8 +5,9 @@
 //! that cannot be shown is logged and otherwise ignored: it never fails a run.
 //!
 //! Lasting conditions, a failing folder or a missing drive, are announced when
-//! they start, not on every run while they last. Each is remembered by a
-//! marker file under `~/.config/putio/state/`, removed once it clears.
+//! they start or their reason changes, not on every run while they last. Each
+//! is remembered by a marker file under `~/.config/putio/state/` holding the
+//! message shown, removed once it clears.
 
 use log::{debug, warn};
 use std::fs;
@@ -37,37 +38,43 @@ impl Notifier {
         }
     }
 
-    /// Whether a folder's run failed. Announced when it starts failing, and
-    /// again once it has worked in between.
-    pub fn outcome(&self, key: &str, folder: &str, error: Option<&str>) {
-        let started = self.changed(&format!("failed-{}", key), error.is_some());
-        if let (true, Some(error)) = (started, error) {
-            self.show(folder, &format!("Sync failed: {}", first_line(error)));
+    /// Whether a folder's run failed. Announced when it starts failing, when
+    /// it fails for a different reason, and again once it has worked in
+    /// between.
+    pub fn outcome(&self, key: &str, folder: &str, error: Option<&anyhow::Error>) {
+        let message = error.map(crate::problem::summary);
+        if self.changed(&format!("failed-{}", key), message.as_deref()) {
+            if let Some(message) = message {
+                self.show(folder, &message);
+            }
         }
     }
 
     /// Whether a folder's destination is missing. Announced when it goes
     /// missing, and again once it has been back in between.
     pub fn destination(&self, key: &str, folder: &str, destination: &Path, missing: bool) {
-        if self.changed(&format!("missing-{}", key), missing) && missing {
-            self.show(
-                folder,
-                &format!(
-                    "{} was not found. Is the drive connected?",
-                    destination.display()
-                ),
-            );
+        let message = missing.then(|| {
+            format!(
+                "{} was not found. Is the drive connected?",
+                destination.display()
+            )
+        });
+        if self.changed(&format!("missing-{}", key), message.as_deref()) {
+            if let Some(message) = message {
+                self.show(folder, &message);
+            }
         }
     }
 
-    /// Record whether `condition` holds; true when it has just started.
-    fn changed(&self, condition: &str, holds: bool) -> bool {
+    /// Record `condition`'s message, `None` when it does not hold; true when
+    /// it has just started or its message changed.
+    fn changed(&self, condition: &str, message: Option<&str>) -> bool {
         if !self.enabled {
             return false;
         }
         match &self.state_dir {
-            Some(dir) => started(dir, condition, holds),
-            None => holds,
+            Some(dir) => started(dir, condition, message),
+            None => message.is_some(),
         }
     }
 
@@ -103,19 +110,20 @@ impl Notifier {
     }
 }
 
-/// Record in `dir` whether `condition` holds, returning true only when it
-/// holds now and did not before. Errors count as "did not before", so a
-/// broken state directory means more notifications, never fewer.
-fn started(dir: &Path, condition: &str, holds: bool) -> bool {
+/// Record in `dir` the message of `condition`, `None` when it does not hold,
+/// returning true only when it holds now with a message it did not have
+/// before. Errors count as "did not before", so a broken state directory
+/// means more notifications, never fewer.
+fn started(dir: &Path, condition: &str, message: Option<&str>) -> bool {
     let marker = dir.join(condition);
-    if !holds {
+    let Some(message) = message else {
         let _ = fs::remove_file(&marker);
         return false;
-    }
-    if marker.exists() {
+    };
+    if fs::read_to_string(&marker).is_ok_and(|before| before == message) {
         return false;
     }
-    if let Err(e) = fs::create_dir_all(dir).and_then(|()| fs::write(&marker, b"")) {
+    if let Err(e) = fs::create_dir_all(dir).and_then(|()| fs::write(&marker, message)) {
         debug!("Could not record {}: {}", marker.display(), e);
     }
     true
@@ -143,10 +151,6 @@ pub fn delivered_message(paths: &[PathBuf]) -> Option<String> {
             rest.len()
         )),
     }
-}
-
-fn first_line(text: &str) -> &str {
-    text.lines().next().unwrap_or(text)
 }
 
 #[cfg(test)]
@@ -177,14 +181,19 @@ mod tests {
     }
 
     #[test]
-    fn a_lasting_condition_is_announced_once_until_it_clears() {
+    fn a_lasting_condition_is_announced_once_per_reason_until_it_clears() {
         let dir = std::env::temp_dir().join(format!("putio-notify-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        assert!(started(&dir, "missing-1", true), "first time");
-        assert!(!started(&dir, "missing-1", true), "still missing");
-        assert!(!started(&dir, "missing-1", false), "back");
-        assert!(started(&dir, "missing-1", true), "missing again");
-        assert!(started(&dir, "missing-2", true), "another folder");
+        assert!(started(&dir, "failed-1", Some("a")), "first time");
+        assert!(!started(&dir, "failed-1", Some("a")), "still failing");
+        assert!(
+            started(&dir, "failed-1", Some("b")),
+            "failing for another reason"
+        );
+        assert!(!started(&dir, "failed-1", Some("b")), "still that reason");
+        assert!(!started(&dir, "failed-1", None), "working again");
+        assert!(started(&dir, "failed-1", Some("b")), "failing again");
+        assert!(started(&dir, "failed-2", Some("b")), "another folder");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -194,12 +203,6 @@ mod tests {
             enabled: false,
             state_dir: Some(PathBuf::from("/nonexistent/putio-state")),
         };
-        assert!(!notifier.changed("failed-1", true));
-    }
-
-    #[test]
-    fn errors_are_cut_to_their_first_line() {
-        assert_eq!(first_line("boom\ncaused by: x"), "boom");
-        assert_eq!(first_line(""), "");
+        assert!(!notifier.changed("failed-1", Some("boom")));
     }
 }

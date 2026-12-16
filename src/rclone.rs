@@ -11,6 +11,7 @@
 //! environment, never its arguments, which other users can list.
 
 use crate::config::RcloneConfig;
+use crate::problem::{Kind, Problem};
 use crate::token::Token;
 use anyhow::{bail, Context, Result};
 use log::debug;
@@ -33,7 +34,13 @@ impl Rclone {
     pub fn new(settings: &RcloneConfig, token: &Token) -> Result<Rclone> {
         let program = match &settings.path {
             Some(path) if path.is_file() => path.clone(),
-            Some(path) => bail!("rclone was not found at {}", path.display()),
+            Some(path) => {
+                return Err(Problem::new(
+                    Kind::RcloneMissing,
+                    format!("rclone was not found at {}", path.display()),
+                )
+                .into())
+            }
             None => find_program()?,
         };
         debug!("Using rclone at {}", program.display());
@@ -105,10 +112,14 @@ fn find_program() -> Result<PathBuf> {
         .chain(fallback)
         .map(|dir| dir.join("rclone"))
         .find(|candidate| candidate.is_file())
-        .context(
-            "rclone was not found. Install it (on a Mac: `brew install rclone`), \
-             or set `path` under [rclone] in the configuration",
-        )
+        .ok_or_else(|| {
+            Problem::new(
+                Kind::RcloneMissing,
+                "rclone was not found. Install it (on a Mac: `brew install rclone`), \
+                 or set `path` under [rclone] in the configuration",
+            )
+            .into()
+        })
 }
 
 /// The path rclone knows a put.io file by: every folder from put.io's top

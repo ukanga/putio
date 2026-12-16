@@ -165,9 +165,18 @@ pub fn run(mut config: Config) -> Result<()> {
     match config.command.take() {
         Some(Command::Sync { config: path }) => {
             let sync_config = SyncConfig::load(&config_path(path)?)?;
-            config.ensure_token()?;
-            let rclone = Rclone::new(&sync_config.rclone, &config.oauth_token)?;
-            return run_sync(&Client::new(&config.oauth_token), &rclone, &sync_config);
+            let notifier = Notifier::new(sync_config.notify);
+            let ready = config
+                .ensure_token()
+                .and_then(|()| Rclone::new(&sync_config.rclone, &config.oauth_token));
+            notifier.outcome("setup", "putio", ready.as_ref().err());
+            let rclone = ready?;
+            return run_sync(
+                &Client::new(&config.oauth_token),
+                &rclone,
+                &sync_config,
+                &notifier,
+            );
         }
         Some(Command::Schedule { action }) => return run_schedule(&config, action),
         None => {}
@@ -329,9 +338,13 @@ fn schedule_job(config: &Config, path: Option<PathBuf>, every: u64) -> Result<Jo
 /// `putio sync`: every folder in turn. A folder that fails is reported and
 /// the rest still run; the command fails if any did. After each folder, its
 /// `after` command runs for what it delivered, even if it then failed.
-fn run_sync(client: &Client, rclone: &Rclone, sync_config: &SyncConfig) -> Result<()> {
+fn run_sync(
+    client: &Client,
+    rclone: &Rclone,
+    sync_config: &SyncConfig,
+    notifier: &Notifier,
+) -> Result<()> {
     let mut out = io::stdout().lock();
-    let notifier = Notifier::new(sync_config.notify);
     let mut failed = Vec::new();
     for folder in &sync_config.folders {
         let label = folder.label();
@@ -347,15 +360,12 @@ fn run_sync(client: &Client, rclone: &Rclone, sync_config: &SyncConfig) -> Resul
         notifier.delivered(&label, &report.delivered);
         let after = sync::run_after(folder, &report.delivered);
 
-        let errors: Vec<String> = [synced.err(), after.err()]
-            .into_iter()
-            .flatten()
-            .map(|e| format!("{:#}", e))
-            .collect();
+        let errors: Vec<anyhow::Error> =
+            [synced.err(), after.err()].into_iter().flatten().collect();
         for e in &errors {
-            error!("{}: {}", label, e);
+            error!("{}: {:#}", label, e);
         }
-        notifier.outcome(&key, &label, errors.first().map(String::as_str));
+        notifier.outcome(&key, &label, errors.first());
         if !errors.is_empty() {
             failed.push(label);
         }
