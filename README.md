@@ -95,6 +95,30 @@ credentials: anyone who has one can fetch the file without a token. They end up
 in shell history and in `aria2c`'s command line, which is visible to other users
 on a shared host.
 
+## Setup
+
+The quickest start, on a Mac or anywhere else:
+
+```sh
+putio setup
+```
+
+It asks a few questions and does the rest:
+
+1. **The put.io login.** If a saved token works it is used. Otherwise it asks
+   you to paste one (typing is hidden), checks it with put.io and saves it to
+   `~/.config/putio/token`, readable only by you.
+2. **Which folders to download.** Pick from your put.io folders by number, or
+   paste a folder's link.
+3. **Where each one goes.** The suggestion is `~/Downloads/put.io/<folder>`.
+4. **A last check.** putio deletes each file from put.io once it is safely
+   downloaded; setup asks before going ahead.
+
+It then writes the configuration below (keeping an old one as
+`config.toml.bak`), offers to install rclone with Homebrew if it is missing,
+and on a Mac offers to download every hour from then on
+([Schedule](#schedule)).
+
 ## Sync
 
 `putio sync` brings put.io folders down with [rclone](https://rclone.org): for

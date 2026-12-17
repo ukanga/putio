@@ -176,6 +176,12 @@ impl Client {
             .collect())
     }
 
+    /// The folders directly inside `parent_id` (0 for the top level), up to
+    /// 100 of them.
+    pub fn list_folders(&self, parent_id: i64) -> Result<Vec<File>> {
+        self.fetch_files_page(parent_id, 100, Some("FOLDER"))
+    }
+
     /// Like [`Client::list_files`], but each file comes with the names of the
     /// folders between `parent_id` and it, outermost first.
     ///

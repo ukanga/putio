@@ -36,6 +36,10 @@ impl Problem {
         }
     }
 
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
     /// The error for a failed put.io API response: a [`Problem`] when the
     /// status is a known cause, otherwise just `detail`.
     pub fn from_status(status: reqwest::StatusCode, detail: String) -> anyhow::Error {
