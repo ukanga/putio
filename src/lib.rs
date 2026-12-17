@@ -17,6 +17,7 @@ pub mod notify;
 pub mod problem;
 pub mod rclone;
 pub mod schedule;
+pub mod setup;
 pub mod sync;
 mod token;
 

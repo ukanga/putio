@@ -4,14 +4,17 @@
 use crate::api::{Client, FileType};
 use crate::config::{self, SyncConfig};
 use crate::notify::Notifier;
+use crate::problem::{Kind, Problem};
 use crate::rclone::Rclone;
 use crate::schedule::{self, Job};
+use crate::setup;
 use crate::sync::{self, CleanupOptions, DownloadOptions, SyncReport};
 use crate::token::{self, Token};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::builder::PossibleValue;
 use clap::{Parser, Subcommand, ValueEnum};
 use log::error;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -91,6 +94,13 @@ pub enum Command {
     /// files to their destinations and delete them from put.io
     Sync {
         /// Configuration file [default: ~/.config/putio/config.toml]
+        #[arg(long, env = "PUTIO_CONFIG", value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+    /// Answer a few questions to set up `putio sync`: the put.io login, which
+    /// folders to download and where to, and (on a Mac) running it on its own
+    Setup {
+        /// Configuration file to write [default: ~/.config/putio/config.toml]
         #[arg(long, env = "PUTIO_CONFIG", value_name = "PATH")]
         config: Option<PathBuf>,
     },
@@ -179,6 +189,7 @@ pub fn run(mut config: Config) -> Result<()> {
             );
         }
         Some(Command::Schedule { action }) => return run_schedule(&config, action),
+        Some(Command::Setup { config: path }) => return run_setup(&mut config, path),
         None => {}
     }
 
@@ -216,6 +227,231 @@ fn config_path(path: Option<PathBuf>) -> Result<PathBuf> {
         None => config::default_path()
             .ok_or_else(|| anyhow!("cannot find a configuration file: $HOME is not set")),
     }
+}
+
+/// How often `putio setup` schedules `putio sync`.
+const SETUP_INTERVAL_SECS: u64 = 3600;
+
+/// `putio setup`: questions on the terminal, ending in a configuration file,
+/// a saved token, and on a Mac a schedule.
+fn run_setup(config: &mut Config, path: Option<PathBuf>) -> Result<()> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() {
+        bail!("putio setup asks questions, so run it in a terminal window");
+    }
+    let path = config_path(path)?;
+    let home = PathBuf::from(
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .context("$HOME is not set")?,
+    );
+    let mut prompt = setup::Prompt::new(io::stdin().lock(), io::stdout());
+
+    prompt.say("putio setup: a few questions, and putio will download your put.io folders.")?;
+    prompt.say("Press Enter to take the suggestion in [brackets]. Ctrl-C stops at any time.\n")?;
+
+    let client = setup_login(config, &mut prompt)?;
+
+    // Folders.
+    let listed = client.list_folders(0)?;
+    if listed.is_empty() {
+        prompt.say("\nYour put.io account has no folders at its top level.")?;
+    } else {
+        prompt.say("\nYour put.io folders:")?;
+        for (i, folder) in listed.iter().enumerate() {
+            prompt.say(&format!("  {}. {}", i + 1, folder.name))?;
+        }
+    }
+    let picked: Vec<(String, i64)> = loop {
+        let answer = prompt.ask(
+            "\nWhich folders should putio download? Type their numbers \
+             (e.g. 1,3), or paste a put.io folder link:",
+            None,
+        )?;
+        if let Some(id) = setup::folder_id_from(&answer).filter(|_| answer.contains("put.io")) {
+            match client.folder_path(id) {
+                Ok(names) => break vec![(names.last().cloned().unwrap_or_default(), id)],
+                Err(e) => prompt.say(&format!("That folder could not be opened: {:#}", e))?,
+            }
+            continue;
+        }
+        match setup::parse_selection(&answer, listed.len()) {
+            Ok(indexes) => {
+                break indexes
+                    .into_iter()
+                    .map(|i| (listed[i].name.clone(), listed[i].id))
+                    .collect()
+            }
+            Err(e) => prompt.say(&format!("{}. Try again.", e))?,
+        }
+    };
+
+    // Destinations.
+    let mut choices = Vec::new();
+    for (name, putio_id) in picked {
+        let suggested = setup::default_destination(&home, &name);
+        let destination = loop {
+            let answer = prompt.ask(
+                &format!("Where should files from “{}” go?", name),
+                Some(&suggested.display().to_string()),
+            )?;
+            let created = setup::destination_from(&home, &answer).and_then(|dir| {
+                fs::create_dir_all(&dir)
+                    .with_context(|| format!("could not create {}", dir.display()))?;
+                Ok(dir)
+            });
+            match created {
+                Ok(dir) => break dir,
+                Err(e) => prompt.say(&format!("{:#}. Try again.", e))?,
+            }
+        };
+        choices.push(setup::Choice {
+            name,
+            putio_id,
+            destination,
+        });
+    }
+
+    prompt
+        .say("\nputio moves files: each one is downloaded, checked, then deleted from put.io.")?;
+    if !prompt.confirm("Go ahead with these folders?", true)? {
+        bail!("nothing was changed");
+    }
+
+    // The configuration file. An old one is kept beside it.
+    if path.exists() {
+        if !prompt.confirm(
+            &format!("{} already exists. Replace it?", path.display()),
+            false,
+        )? {
+            bail!("{} was left as it was", path.display());
+        }
+        let backup = path.with_extension("toml.bak");
+        fs::copy(&path, &backup).with_context(|| format!("backing up {}", path.display()))?;
+        prompt.say(&format!("The old one is saved as {}.", backup.display()))?;
+    }
+    let text = setup::config_text(&choices);
+    SyncConfig::parse(&text).context("putio setup wrote a configuration it cannot read")?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    prompt.say(&format!("Saved the settings in {}.", path.display()))?;
+
+    // rclone.
+    let sync_config = SyncConfig::load(&path)?;
+    if Rclone::new(&sync_config.rclone, &config.oauth_token).is_err() && !setup_rclone(&mut prompt)?
+    {
+        prompt.say(
+            "\nputio needs rclone to download. Install it from https://rclone.org/install/, \
+             then run putio setup again.",
+        )?;
+        return Ok(());
+    }
+
+    // Running on its own.
+    if cfg!(target_os = "macos")
+        && prompt.confirm("\nDownload on its own every hour from now on?", true)?
+    {
+        let job = schedule_job(config, Some(path.clone()), SETUP_INTERVAL_SECS)?;
+        schedule::install(&job)?;
+        prompt.say("Done. putio will download every hour, starting now.")?;
+        prompt.say("You will get a notification when files arrive.")?;
+        prompt.say(
+            "To stop: putio schedule remove. To see how it is going: putio schedule status.",
+        )?;
+    } else {
+        prompt.say("\nDone. Run `putio sync` to download now.")?;
+    }
+    Ok(())
+}
+
+/// The put.io login for `putio setup`: the one given or saved if put.io
+/// accepts it, otherwise one pasted in and then saved.
+fn setup_login(
+    config: &mut Config,
+    prompt: &mut setup::Prompt<impl io::BufRead, impl io::Write>,
+) -> Result<Client> {
+    let given = config.token_command.is_some() || config.token_file.is_some();
+    let existing = if given {
+        Some(token::resolve(
+            config.token_command.as_deref(),
+            config.token_file.as_deref(),
+        )?)
+    } else {
+        token::resolve_stored().ok()
+    };
+    if let Some(token) = existing {
+        let client = Client::new(&token);
+        match client.list_folders(0) {
+            Ok(_) => {
+                prompt.say("Your saved put.io login works.")?;
+                config.oauth_token = token;
+                return Ok(client);
+            }
+            Err(e) if given || !is_login_rejected(&e) => return Err(e),
+            Err(_) => prompt.say("put.io no longer accepts the saved login.")?,
+        }
+    }
+
+    prompt.say("putio needs a put.io token to reach your files. To get one:")?;
+    prompt.say("  1. Open https://app.put.io/settings/account/oauth/apps")?;
+    prompt.say("  2. Create an app (any name), then copy its OAuth token")?;
+    for _ in 0..3 {
+        let answer =
+            prompt.ask_hidden("Paste the token here (it will not show) and press Enter:")?;
+        let Ok(token) = Token::parse(&answer, "the pasted text") else {
+            prompt.say(
+                "That does not look like a put.io token. Copy only the token and paste it again.",
+            )?;
+            continue;
+        };
+        let client = Client::new(&token);
+        match client.list_folders(0) {
+            Ok(_) => {
+                let saved = token::save(&token)?;
+                prompt.say(&format!(
+                    "put.io accepted it. Saved in {}.",
+                    saved.display()
+                ))?;
+                config.oauth_token = token;
+                return Ok(client);
+            }
+            Err(e) if is_login_rejected(&e) => {
+                prompt.say("put.io did not accept that token. Check it and paste it again.")?
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("no working put.io token was given; run putio setup again when you have one")
+}
+
+fn is_login_rejected(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Problem>()
+        .is_some_and(|p| p.kind() == Kind::LoginRejected)
+}
+
+/// Offer to install rclone with Homebrew. True once rclone is installed.
+fn setup_rclone(prompt: &mut setup::Prompt<impl io::BufRead, impl io::Write>) -> Result<bool> {
+    let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file());
+    let Some(brew) = brew else {
+        return Ok(false);
+    };
+    if !prompt.confirm(
+        "\nputio downloads with rclone, which is not installed. Install it with Homebrew now?",
+        true,
+    )? {
+        return Ok(false);
+    }
+    let status = std::process::Command::new(brew)
+        .args(["install", "rclone"])
+        .status()
+        .context("running Homebrew")?;
+    Ok(status.success())
 }
 
 /// `putio schedule`.
