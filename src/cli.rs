@@ -395,8 +395,9 @@ fn setup_login(
     }
 
     prompt.say("putio needs a put.io token to reach your files. To get one:")?;
-    prompt.say("  1. Open https://app.put.io/settings/account/oauth/apps")?;
-    prompt.say("  2. Create an app (any name), then copy its OAuth token")?;
+    prompt.say(&format!("  1. Open {}", token::TOKEN_PAGE))?;
+    prompt.say("  2. Click Create App, give it any name, and save")?;
+    prompt.say("  3. Click the key icon next to the app and copy its OAuth token")?;
     for _ in 0..3 {
         let answer =
             prompt.ask_hidden("Paste the token here (it will not show) and press Enter:")?;

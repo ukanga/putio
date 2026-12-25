@@ -9,8 +9,9 @@ deleted to free up allocated space.
 
 ## The token
 
-Start by registering your application and obtaining your API credentials from
-the [OAuth Apps page](https://app.put.io/settings/account/oauth/apps).
+Get a token on put.io's [API page](https://app.put.io/oauth): click **Create
+App**, give it any name and save, then click the key icon next to the app and
+copy its OAuth token.
 
 A put.io token does not expire and the v2 API exposes no scoping, so it is a
 full-account credential: anything holding it can list, download and delete
@@ -79,7 +80,7 @@ to the message listing every source rather than a D-Bus error.
 
 **If a token leaks**, deleting it locally is not enough — `putio --logout` does
 not revoke anything. Revoke it on the
-[OAuth Apps page](https://app.put.io/settings/account/oauth/apps) and issue a
+[API page](https://app.put.io/oauth) and issue a
 new one.
 
 In Docker, pass the token in at run time rather than baking it into an image:

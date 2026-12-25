@@ -104,7 +104,7 @@ fn no_token_help() -> String {
          \x20 --token-file PATH     ($PUTIO_TOKEN_FILE)\n\
          \x20 $PUTIO_TOKEN\n\
          \x20 {default_path} (mode 0600){keyring}\n\
-         Get a token from https://app.put.io/settings/account/oauth/apps"
+         Get a token at {TOKEN_PAGE}: Create App, then the key icon beside it"
     )
 }
 
@@ -180,6 +180,9 @@ fn check_permissions(path: &Path) -> Result<()> {
 fn check_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
+
+/// The put.io page where OAuth apps, and their tokens, are made and revoked.
+pub(crate) const TOKEN_PAGE: &str = "https://app.put.io/oauth";
 
 /// `$XDG_CONFIG_HOME/putio`, else `~/.config/putio`: where the token file and
 /// the sync configuration live.
@@ -316,10 +319,7 @@ pub fn logout() -> Result<()> {
     match keyring_entry()?.delete_credential() {
         Ok(()) => {
             eprintln!("Deleted the put.io token from the OS keyring.");
-            eprintln!(
-                "It still works until you revoke it at \
-                 https://app.put.io/settings/account/oauth/apps"
-            );
+            eprintln!("It still works until you revoke it at {}", TOKEN_PAGE);
             Ok(())
         }
         Err(keyring::Error::NoEntry) => {
