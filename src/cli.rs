@@ -36,7 +36,7 @@ impl ValueEnum for FileType {
 #[derive(Parser, Debug)]
 // long_about = None keeps the rustdoc above out of --help, which is written for
 // someone running the binary, not reading the crate.
-#[command(about = "List, download, and clean up files on put.io", long_about = None)]
+#[command(version, about = "List, download, and clean up files on put.io", long_about = None)]
 // `putio sync` needs no folder id: the configuration file names the folders.
 #[command(subcommand_negates_reqs = true)]
 pub struct Config {

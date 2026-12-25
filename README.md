@@ -7,6 +7,26 @@ file download URLs. When a file in the current directory has the same name as
 one on put.io, the local file is moved to `completed/` and the put.io copy is
 deleted to free up allocated space.
 
+## Install
+
+On a Mac (or Linux) with [Homebrew](https://brew.sh), this installs putio and
+rclone, which it downloads with:
+
+```sh
+brew install ukanga/tap/putio
+putio setup
+```
+
+`putio setup` then asks which put.io folders to download, and where to
+([Setup](#setup)).
+
+Without Homebrew, each [release](https://github.com/ukanga/putio/releases) has
+putio for Apple silicon and Intel Macs and for Linux (x86_64 and arm64); put
+`putio` somewhere on your `PATH` and install rclone. A Mac refuses to open a
+program downloaded in a browser that is not signed by an Apple developer;
+`xattr -d com.apple.quarantine putio` lets it run. Or build it:
+`cargo install --git https://github.com/ukanga/putio --features keyring`.
+
 ## The token
 
 Get a token on put.io's [API page](https://app.put.io/oauth): click **Create
