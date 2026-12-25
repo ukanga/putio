@@ -104,7 +104,9 @@ The quickest start, on a Mac or anywhere else:
 putio setup
 ```
 
-It asks a few questions and does the rest:
+It first checks that rclone, which does the downloading, is installed; if not,
+it offers to install it with Homebrew, or says where to get it, before asking
+anything. Then it asks a few questions and does the rest:
 
 1. **The put.io login.** If a saved token works it is used. Otherwise it asks
    you to paste one (typing is hidden), checks it with put.io and saves it to
@@ -116,8 +118,7 @@ It asks a few questions and does the rest:
    downloaded; setup asks before going ahead.
 
 It then writes the configuration below (keeping an old one as
-`config.toml.bak`), offers to install rclone with Homebrew if it is missing,
-and on a Mac offers to download every hour from then on
+`config.toml.bak`), and on a Mac offers to download every hour from then on
 ([Schedule](#schedule)).
 
 ## Sync

@@ -250,6 +250,20 @@ fn run_setup(config: &mut Config, path: Option<PathBuf>) -> Result<()> {
     prompt.say("putio setup: a few questions, and putio will download your put.io folders.")?;
     prompt.say("Press Enter to take the suggestion in [brackets]. Ctrl-C stops at any time.\n")?;
 
+    // rclone first: without it nothing can download, so asking anything else
+    // would only mean answering it all again later.
+    let rclone_settings = SyncConfig::load(&path)
+        .map(|existing| existing.rclone)
+        .unwrap_or_default();
+    let has_rclone = || Rclone::new(&rclone_settings, &Token::default()).is_ok();
+    if !has_rclone() && !(setup_rclone(&mut prompt)? && has_rclone()) {
+        prompt.say(
+            "putio downloads with rclone, which is not installed. Install it from \
+             https://rclone.org/install/, then run putio setup again.",
+        )?;
+        return Ok(());
+    }
+
     let client = setup_login(config, &mut prompt)?;
 
     // Folders.
@@ -330,24 +344,13 @@ fn run_setup(config: &mut Config, path: Option<PathBuf>) -> Result<()> {
         fs::copy(&path, &backup).with_context(|| format!("backing up {}", path.display()))?;
         prompt.say(&format!("The old one is saved as {}.", backup.display()))?;
     }
-    let text = setup::config_text(&choices);
+    let text = setup::config_text(&choices, &rclone_settings);
     SyncConfig::parse(&text).context("putio setup wrote a configuration it cannot read")?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     prompt.say(&format!("Saved the settings in {}.", path.display()))?;
-
-    // rclone.
-    let sync_config = SyncConfig::load(&path)?;
-    if Rclone::new(&sync_config.rclone, &config.oauth_token).is_err() && !setup_rclone(&mut prompt)?
-    {
-        prompt.say(
-            "\nputio needs rclone to download. Install it from https://rclone.org/install/, \
-             then run putio setup again.",
-        )?;
-        return Ok(());
-    }
 
     // Running on its own.
     if cfg!(target_os = "macos")
@@ -443,7 +446,7 @@ fn setup_rclone(prompt: &mut setup::Prompt<impl io::BufRead, impl io::Write>) ->
         return Ok(false);
     };
     if !prompt.confirm(
-        "\nputio downloads with rclone, which is not installed. Install it with Homebrew now?",
+        "putio downloads with rclone, which is not installed. Install it with Homebrew now?",
         true,
     )? {
         return Ok(false);

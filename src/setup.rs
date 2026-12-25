@@ -5,6 +5,7 @@
 //! given, so they can be tested; `cli` strings them together with put.io and
 //! the file system.
 
+use crate::config::RcloneConfig;
 use anyhow::{bail, Context, Result};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -161,8 +162,9 @@ pub fn destination_from(home: &Path, answer: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The configuration file for `choices`.
-pub fn config_text(choices: &[Choice]) -> String {
+/// The configuration file for `choices`, keeping `rclone` settings that differ
+/// from the defaults (from an earlier configuration).
+pub fn config_text(choices: &[Choice], rclone: &RcloneConfig) -> String {
     let mut text = String::from(
         "# Written by `putio setup`. Each [[folder]] is a put.io folder that\n\
          # `putio sync` downloads to `destination`, deleting each file from\n\
@@ -175,6 +177,16 @@ pub fn config_text(choices: &[Choice]) -> String {
             choice.putio_id,
             toml_string(&choice.destination.to_string_lossy()),
         ));
+    }
+    if *rclone != RcloneConfig::default() {
+        text.push_str("\n[rclone]\n");
+        if let Some(path) = &rclone.path {
+            text.push_str(&format!(
+                "path = {}\n",
+                toml_string(&path.to_string_lossy())
+            ));
+        }
+        text.push_str(&format!("streams = {}\n", rclone.streams));
     }
     text
 }
@@ -260,7 +272,7 @@ mod tests {
                 destination: PathBuf::from("/Users/someone/Downloads/put.io/Movies"),
             },
         ];
-        let config = SyncConfig::parse(&config_text(&choices)).unwrap();
+        let config = SyncConfig::parse(&config_text(&choices, &RcloneConfig::default())).unwrap();
         assert_eq!(config.folders.len(), 2);
         assert_eq!(
             config.folders[0].name.as_deref(),
@@ -270,6 +282,22 @@ mod tests {
         assert_eq!(config.folders[0].destination, PathBuf::from("/media/tv"));
         assert_eq!(config.folders[1].putio_id, 987654321);
         assert!(config.notify);
+    }
+
+    #[test]
+    fn earlier_rclone_settings_are_kept() {
+        let choices = vec![Choice {
+            name: "Inbox".into(),
+            putio_id: 123456789,
+            destination: PathBuf::from("/media/tv"),
+        }];
+        assert!(!config_text(&choices, &RcloneConfig::default()).contains("[rclone]"));
+        let rclone = RcloneConfig {
+            path: Some(PathBuf::from("/opt/rclone/rclone")),
+            streams: 4,
+        };
+        let config = SyncConfig::parse(&config_text(&choices, &rclone)).unwrap();
+        assert_eq!(config.rclone, rclone);
     }
 
     #[test]
