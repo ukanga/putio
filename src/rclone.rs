@@ -51,6 +51,11 @@ impl Rclone {
         })
     }
 
+    /// The rclone program that runs.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
     /// Download the put.io file at `remote_path` (from put.io's top level,
     /// as [`remote_path`] builds it) to `dest`.
     pub fn copy(&self, remote_path: &str, dest: &Path) -> Result<()> {

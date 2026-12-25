@@ -36,6 +36,9 @@ pub struct Job {
     pub interval_secs: u64,
     /// Where the job's output goes.
     pub log: PathBuf,
+    /// The folder holding the rclone `putio schedule install` found, searched
+    /// first by the job: launchd does not use the shell's `PATH`.
+    pub rclone_dir: Option<PathBuf>,
 }
 
 impl Job {
@@ -53,6 +56,22 @@ impl Job {
             self.config.display().to_string(),
         ]);
         args
+    }
+
+    /// The `PATH` the job runs with: rclone's folder, then the usual places.
+    /// A folder that cannot go in a `PATH` (it holds a `:`) is left out.
+    pub fn path(&self) -> String {
+        match &self.rclone_dir {
+            Some(dir) => {
+                let dir = dir.display().to_string();
+                if dir.contains(':') || JOB_PATH.split(':').any(|d| d == dir) {
+                    JOB_PATH.to_string()
+                } else {
+                    format!("{}:{}", dir, JOB_PATH)
+                }
+            }
+            None => JOB_PATH.to_string(),
+        }
     }
 
     /// The LaunchAgent property list.
@@ -94,7 +113,7 @@ impl Job {
             label = LABEL,
             args = args,
             interval = self.interval_secs,
-            path = JOB_PATH,
+            path = xml_escape(&self.path()),
             log = log,
         )
     }
@@ -316,7 +335,24 @@ mod tests {
             config: PathBuf::from("/Users/me/.config/putio/config.toml"),
             interval_secs: 3600,
             log: PathBuf::from("/Users/me/Library/Logs/putio/sync.log"),
+            rclone_dir: None,
         }
+    }
+
+    #[test]
+    fn the_job_searches_rclones_folder_first() {
+        let mut job = job();
+        assert_eq!(job.path(), JOB_PATH);
+        job.rclone_dir = Some(PathBuf::from("/Users/me/.local/bin"));
+        assert_eq!(job.path(), format!("/Users/me/.local/bin:{}", JOB_PATH));
+        assert!(job.plist().contains(&format!(
+            "<string>/Users/me/.local/bin:{}</string>",
+            JOB_PATH
+        )));
+        job.rclone_dir = Some(PathBuf::from("/usr/local/bin"));
+        assert_eq!(job.path(), JOB_PATH, "already searched");
+        job.rclone_dir = Some(PathBuf::from("/Users/me/odd:dir"));
+        assert_eq!(job.path(), JOB_PATH, "cannot go in a PATH");
     }
 
     #[test]
