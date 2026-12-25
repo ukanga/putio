@@ -175,6 +175,10 @@ How it behaves:
   file, since put.io limits each one (about 1 MB/s each in testing), checks the
   result against put.io's checksum, and retries failed parts. An interrupted
   file starts again on the next run.
+- **Retries are logged as warnings**, so throttling shows up: put.io answering
+  HTTP 429 or 5xx, a dropped connection, and rclone's own retries. Of rclone's
+  other output only its errors and notices are kept, with the token masked.
+  `grep WARN ~/Library/Logs/putio/sync.log` lists them on a Mac.
 - **Files rclone cannot name exactly are skipped**, with a warning: two files
   of the same name in one put.io folder, and names with `/`, `\` or control
   characters.
@@ -222,6 +226,10 @@ It installs a launchd LaunchAgent, `~/Library/LaunchAgents/putio.sync.plist`:
   mid-download. Closing the lid still puts it to sleep; the next run picks up.
 - A run is never started while the previous one is still going, and runs
   missed while the Mac slept become one run when it wakes.
+- The first run starts as soon as it is installed, and at each login.
+- Scheduled runs do not see your shell's `PATH`, so the folder `install`
+  found rclone in (`~/.local/bin`, say) is searched first. Moved rclone? Run
+  `install` again.
 - Output goes to `~/Library/Logs/putio/sync.log`, which Console shows.
 
 On Linux, use a systemd user timer instead:

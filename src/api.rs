@@ -5,7 +5,7 @@
 
 use crate::problem::Problem;
 use anyhow::{anyhow, bail, Context, Result};
-use log::debug;
+use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -384,8 +384,8 @@ fn send_with_retry(
                     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
                 if retryable && attempt < MAX_RETRIES {
                     let delay = RETRY_BASE_DELAY_MS << attempt;
-                    debug!(
-                        "Retryable HTTP {} (retry {}/{}), backing off {}ms",
+                    warn!(
+                        "put.io answered HTTP {}, retry {}/{} in {}ms",
                         status,
                         attempt + 1,
                         MAX_RETRIES,
@@ -399,8 +399,8 @@ fn send_with_retry(
             }
             Err(e) if attempt < MAX_RETRIES => {
                 let delay = RETRY_BASE_DELAY_MS << attempt;
-                debug!(
-                    "Transport error '{}' (retry {}/{}), backing off {}ms",
+                warn!(
+                    "Could not reach put.io ({}), retry {}/{} in {}ms",
                     e,
                     attempt + 1,
                     MAX_RETRIES,

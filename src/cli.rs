@@ -501,7 +501,13 @@ fn run_schedule(config: &Config, action: ScheduleAction) -> Result<()> {
             }
             match status.last_exit.as_deref() {
                 Some("0") => println!("The last run succeeded."),
-                Some(code) if code.starts_with("(never") => println!("It has not run yet."),
+                Some(code) if code.starts_with("(never") => {
+                    if status.running {
+                        println!("This is its first run.");
+                    } else {
+                        println!("It has not run yet.");
+                    }
+                }
                 Some(code) => println!("The last run failed (exit code {}).", code),
                 None => {}
             }
@@ -555,8 +561,10 @@ fn schedule_job(config: &Config, path: Option<PathBuf>, every: u64) -> Result<Jo
         })?;
         (token, Vec::new())
     };
-    // Fails now, not at 3am, if rclone is missing.
-    Rclone::new(&sync_config.rclone, &token)?;
+    // Fails now, not at 3am, if rclone is missing. The job looks in the
+    // folder it was found in, since launchd does not use this shell's PATH.
+    let rclone = Rclone::new(&sync_config.rclone, &token)?;
+    let rclone_dir = rclone.program().parent().map(Path::to_path_buf);
 
     // As invoked, not with symlinks resolved: Homebrew's bin/putio links into
     // a versioned folder that the next upgrade deletes.
@@ -572,6 +580,7 @@ fn schedule_job(config: &Config, path: Option<PathBuf>, every: u64) -> Result<Jo
         config: path,
         interval_secs: every,
         log: schedule::log_path()?,
+        rclone_dir,
     })
 }
 

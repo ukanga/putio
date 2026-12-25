@@ -9,14 +9,21 @@
 //! `RCLONE_*` variables, so a user's own rclone setup can neither change how
 //! it downloads nor be changed by it. The token reaches rclone through its
 //! environment, never its arguments, which other users can list.
+//!
+//! rclone runs at its most detailed log level, but only some of what it says
+//! reaches putio's log: its errors and notices as they are, and its retries
+//! (throttling by put.io, dropped connections) as warnings, so they can be
+//! counted. Everything else is dropped. The token is masked in whatever is
+//! passed on.
 
 use crate::config::RcloneConfig;
 use crate::problem::{Kind, Problem};
 use crate::token::Token;
 use anyhow::{bail, Context, Result};
-use log::debug;
+use log::{debug, warn};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Where to look for rclone after the configured path, the directory `putio`
 /// runs from and `PATH`. launchd jobs get a minimal `PATH` without Homebrew's.
@@ -51,12 +58,35 @@ impl Rclone {
         })
     }
 
+    /// The rclone program that runs.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
     /// Download the put.io file at `remote_path` (from put.io's top level,
     /// as [`remote_path`] builds it) to `dest`.
     pub fn copy(&self, remote_path: &str, dest: &Path) -> Result<()> {
-        let status = self
+        let mut child = self
             .command(remote_path, dest)
-            .status()
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("running {}", self.program.display()))?;
+        if let Some(stderr) = child.stderr.take() {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                match triage(&line) {
+                    Some(Said::Retry(text)) => {
+                        warn!("rclone: {}", mask(text, self.token.expose()))
+                    }
+                    Some(Said::Problem(text)) => {
+                        eprintln!("rclone: {}", mask(text, self.token.expose()))
+                    }
+                    None => {}
+                }
+            }
+        }
+        let status = child
+            .wait()
             .with_context(|| format!("running {}", self.program.display()))?;
         if !status.success() {
             bail!(
@@ -86,13 +116,61 @@ impl Rclone {
             .env("RCLONE_PUTIO_TOKEN", token.to_string())
             .arg("--config")
             .arg("")
-            .arg("--quiet")
+            .arg("--log-level")
+            .arg("DEBUG")
             .arg("--multi-thread-streams")
             .arg(self.streams.to_string())
             .arg("copyto")
             .arg(format!(":putio:{}", remote_path))
             .arg(dest);
         command
+    }
+}
+
+/// What a line rclone printed is worth passing on.
+#[derive(Debug, PartialEq)]
+enum Said<'a> {
+    /// A retry: put.io throttling, or a request or connection that failed
+    /// and is being tried again.
+    Retry(&'a str),
+    /// An error or notice.
+    Problem(&'a str),
+}
+
+/// Sort a line of rclone's log (`2026/01/02 03:04:05 LEVEL : text`), returning
+/// its text without the time and level, or `None` for a line to drop.
+fn triage(line: &str) -> Option<Said<'_>> {
+    const LEVELS: [&str; 6] = ["DEBUG", "INFO", "NOTICE", "ERROR", "CRITICAL", "EMERGENCY"];
+    let (level, text) = LEVELS.iter().find_map(|level| {
+        let marker = format!(" {}", level);
+        let at = line.find(&marker)?;
+        let rest = line[at + marker.len()..].trim_start();
+        Some((*level, rest.strip_prefix(':')?.trim()))
+    })?;
+    let lower = text.to_ascii_lowercase();
+    let retry = [
+        "low level retry",
+        "rate limit",
+        "too many requests",
+        "attempt ",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if retry {
+        Some(Said::Retry(text))
+    } else if matches!(level, "NOTICE" | "ERROR" | "CRITICAL" | "EMERGENCY") {
+        Some(Said::Problem(text))
+    } else {
+        None
+    }
+}
+
+/// `text` with every copy of `secret` replaced by `***`.
+fn mask(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "***")
     }
 }
 
@@ -231,7 +309,8 @@ mod tests {
             [
                 "--config",
                 "",
-                "--quiet",
+                "--log-level",
+                "DEBUG",
                 "--multi-thread-streams",
                 "10",
                 "copyto",
@@ -239,6 +318,57 @@ mod tests {
                 "/staging/1.part"
             ]
         );
+    }
+
+    #[test]
+    fn retries_and_problems_are_kept_and_the_rest_dropped() {
+        let t = "2026/12/25 12:00:00";
+        assert_eq!(
+            triage(&format!(
+                "{t} DEBUG : pacer: low level retry 1/10 (error 429 Too Many Requests)"
+            )),
+            Some(Said::Retry(
+                "pacer: low level retry 1/10 (error 429 Too Many Requests)"
+            ))
+        );
+        assert_eq!(
+            triage(&format!(
+                "{t} DEBUG : pacer: Rate limited, increasing sleep to 20ms"
+            )),
+            Some(Said::Retry("pacer: Rate limited, increasing sleep to 20ms"))
+        );
+        assert_eq!(
+            triage(&format!(
+                "{t} ERROR : Attempt 1/3 failed with 1 errors and: EOF"
+            )),
+            Some(Said::Retry("Attempt 1/3 failed with 1 errors and: EOF"))
+        );
+        assert_eq!(
+            triage(&format!("{t} ERROR : ep.mkv: Failed to copy: not found")),
+            Some(Said::Problem("ep.mkv: Failed to copy: not found"))
+        );
+        assert_eq!(
+            triage(&format!("{t} NOTICE: Config file \"\" not found")),
+            Some(Said::Problem("Config file \"\" not found"))
+        );
+        assert_eq!(
+            triage(&format!("{t} DEBUG : multi-thread copy: chunk 3/8")),
+            None
+        );
+        assert_eq!(triage(&format!("{t} INFO  : ep.mkv: Copied (new)")), None);
+        assert_eq!(triage("Transferred: 1 / 1, 100%"), None);
+    }
+
+    #[test]
+    fn the_token_is_masked() {
+        assert_eq!(
+            mask(
+                "Setting --putio-token=\"abc429\" from environment",
+                "abc429"
+            ),
+            "Setting --putio-token=\"***\" from environment"
+        );
+        assert_eq!(mask("nothing here", ""), "nothing here");
     }
 
     #[test]
