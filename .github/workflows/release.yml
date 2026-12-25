@@ -1,0 +1,226 @@
+name: Release
+
+# A v* tag builds putio for macOS (Apple silicon and Intel) and Linux
+# (x86_64 and arm64), publishes them as a GitHub Release, and updates the
+# Homebrew formula in ukanga/homebrew-tap.
+#
+# A pull request that changes this workflow or the formula script builds
+# everything and checks the formula with Homebrew, but publishes nothing.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/scripts/formula.sh'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-latest is Apple silicon; Intel builds there as a cross
+          # target. The keychain works on a Mac, so macOS builds have it.
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            features: keyring
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            features: keyring
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            features: ''
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            features: ''
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.97
+        uses: dtolnay/rust-toolchain@1.97
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Name the release
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_ENV"
+          fi
+
+      # The tag and Cargo.toml must agree, or `putio --version` and the
+      # formula's test would disagree with the release's name.
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$cargo_version" != "$VERSION" ]; then
+            echo "::error::tag v$VERSION but Cargo.toml says $cargo_version"
+            exit 1
+          fi
+
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} \
+            ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+
+      # The Intel Mac build cannot run on an Apple silicon runner; it is
+      # only checked to be an x86_64 program.
+      - name: Check the Intel Mac build is for Intel
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: lipo -archs target/${{ matrix.target }}/release/putio | grep -qx x86_64
+
+      - name: Check the binary runs and knows its version
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          out=$(target/${{ matrix.target }}/release/putio --version)
+          echo "$out"
+          [ "$out" = "putio $VERSION" ]
+
+      - name: Package
+        shell: bash
+        run: |
+          name="putio-v$VERSION-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp target/${{ matrix.target }}/release/putio README.md LICENSE "dist/$name/"
+          tar -C "dist/$name" -czf "dist/$name.tar.gz" putio README.md LICENSE
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          cat "dist/$name.tar.gz.sha256"
+
+      - name: Keep the archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: putio-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  # Installs the formula from this build's archives with Homebrew and runs its
+  # test, on Apple silicon. Archives are served from a local web server, since
+  # on a pull request there is no release to download them from.
+  formula:
+    needs: build
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Collect the archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: putio-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write the formula
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          .github/scripts/formula.sh "$version" dist > putio.rb
+          cat putio.rb
+
+      - name: Install it with Homebrew and run its test
+        run: |
+          set -euo pipefail
+          python3 -m http.server 8642 --directory dist >/dev/null 2>&1 &
+          server=$!
+          trap 'kill $server' EXIT
+          sleep 2
+          brew tap-new --no-git local/putio-test
+          tap="$(brew --repository local/putio-test)"
+          sed "s|https://github.com/ukanga/putio/releases/download/v$VERSION|http://127.0.0.1:8642|" \
+            putio.rb > "$tap/Formula/putio.rb"
+          brew install local/putio-test/putio
+          brew test local/putio-test/putio
+          putio --version
+          brew uninstall putio
+          brew untap local/putio-test
+
+      - name: Keep the formula
+        uses: actions/upload-artifact@v4
+        with:
+          name: formula
+          path: putio.rb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: formula
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Collect the archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: putio-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
+
+  # Pushes with a deploy key for ukanga/homebrew-tap, kept in the
+  # HOMEBREW_TAP_DEPLOY_KEY secret: GITHUB_TOKEN cannot write to another repo.
+  homebrew:
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the tap
+        uses: actions/checkout@v7
+        with:
+          repository: ukanga/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+
+      - name: Collect the formula
+        uses: actions/download-artifact@v4
+        with:
+          name: formula
+          path: formula
+
+      - name: Push the formula
+        run: |
+          mkdir -p tap/Formula
+          cp formula/putio.rb tap/Formula/putio.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/putio.rb
+          if git diff --cached --quiet; then
+            echo "The formula is already up to date."
+            exit 0
+          fi
+          git commit -m "putio ${GITHUB_REF_NAME#v}"
+          git push
