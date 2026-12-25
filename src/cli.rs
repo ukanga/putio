@@ -501,7 +501,13 @@ fn run_schedule(config: &Config, action: ScheduleAction) -> Result<()> {
             }
             match status.last_exit.as_deref() {
                 Some("0") => println!("The last run succeeded."),
-                Some(code) if code.starts_with("(never") => println!("It has not run yet."),
+                Some(code) if code.starts_with("(never") => {
+                    if status.running {
+                        println!("This is its first run.");
+                    } else {
+                        println!("It has not run yet.");
+                    }
+                }
                 Some(code) => println!("The last run failed (exit code {}).", code),
                 None => {}
             }
