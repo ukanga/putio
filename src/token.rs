@@ -104,7 +104,7 @@ fn no_token_help() -> String {
          \x20 --token-file PATH     ($PUTIO_TOKEN_FILE)\n\
          \x20 $PUTIO_TOKEN\n\
          \x20 {default_path} (mode 0600){keyring}\n\
-         Get a token from https://app.put.io/settings/account/oauth/apps"
+         Get a token at {TOKEN_PAGE}: Create App, then the key icon beside it"
     )
 }
 
@@ -181,6 +181,9 @@ fn check_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The put.io page where OAuth apps, and their tokens, are made and revoked.
+pub(crate) const TOKEN_PAGE: &str = "https://app.put.io/oauth";
+
 /// `$XDG_CONFIG_HOME/putio`, else `~/.config/putio`: where the token file and
 /// the sync configuration live.
 pub(crate) fn config_dir() -> Option<PathBuf> {
@@ -193,6 +196,38 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
                 .map(|home| PathBuf::from(home).join(".config"))
         })?;
     Some(config_home.join("putio"))
+}
+
+/// Save `token` to the default token file, readable by its owner only, so
+/// that later runs (and scheduled ones) find it. Returns the file's path.
+pub(crate) fn save(token: &Token) -> Result<PathBuf> {
+    let path = default_token_path().context("cannot save the token: $HOME is not set")?;
+    save_to(&path, token)?;
+    Ok(path)
+}
+
+fn save_to(path: &Path, token: &Token) -> Result<()> {
+    let path = path.to_path_buf();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        // An existing file keeps its mode through open; tighten it first.
+        if path.exists() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("protecting {}", path.display()))?;
+        }
+    }
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    std::io::Write::write_all(&mut file, format!("{}\n", token.expose()).as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn default_token_path() -> Option<PathBuf> {
@@ -284,10 +319,7 @@ pub fn logout() -> Result<()> {
     match keyring_entry()?.delete_credential() {
         Ok(()) => {
             eprintln!("Deleted the put.io token from the OS keyring.");
-            eprintln!(
-                "It still works until you revoke it at \
-                 https://app.put.io/settings/account/oauth/apps"
-            );
+            eprintln!("It still works until you revoke it at {}", TOKEN_PAGE);
             Ok(())
         }
         Err(keyring::Error::NoEntry) => {
@@ -362,6 +394,25 @@ mod tests {
             .expect_err("a sentence is not a token");
         assert!(err.to_string().contains("whitespace"), "{}", err);
         assert!(!err.to_string().contains("decryption"), "{}", err);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_token_is_private_and_reads_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("putio-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("putio").join("token");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let token = Token::parse("abc123", "a test").unwrap();
+        save_to(&path, &token).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(from_file(&path).unwrap(), token);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

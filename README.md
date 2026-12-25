@@ -9,8 +9,9 @@ deleted to free up allocated space.
 
 ## The token
 
-Start by registering your application and obtaining your API credentials from
-the [OAuth Apps page](https://app.put.io/settings/account/oauth/apps).
+Get a token on put.io's [API page](https://app.put.io/oauth): click **Create
+App**, give it any name and save, then click the key icon next to the app and
+copy its OAuth token.
 
 A put.io token does not expire and the v2 API exposes no scoping, so it is a
 full-account credential: anything holding it can list, download and delete
@@ -79,7 +80,7 @@ to the message listing every source rather than a D-Bus error.
 
 **If a token leaks**, deleting it locally is not enough — `putio --logout` does
 not revoke anything. Revoke it on the
-[OAuth Apps page](https://app.put.io/settings/account/oauth/apps) and issue a
+[API page](https://app.put.io/oauth) and issue a
 new one.
 
 In Docker, pass the token in at run time rather than baking it into an image:
@@ -94,6 +95,31 @@ Note that the download URLs `putio` prints are themselves short-lived
 credentials: anyone who has one can fetch the file without a token. They end up
 in shell history and in `aria2c`'s command line, which is visible to other users
 on a shared host.
+
+## Setup
+
+The quickest start, on a Mac or anywhere else:
+
+```sh
+putio setup
+```
+
+It first checks that rclone, which does the downloading, is installed; if not,
+it offers to install it with Homebrew, or says where to get it, before asking
+anything. Then it asks a few questions and does the rest:
+
+1. **The put.io login.** If a saved token works it is used. Otherwise it asks
+   you to paste one (typing is hidden), checks it with put.io and saves it to
+   `~/.config/putio/token`, readable only by you.
+2. **Which folders to download.** Pick from your put.io folders by number, or
+   paste a folder's link.
+3. **Where each one goes.** The suggestion is `~/Downloads/put.io/<folder>`.
+4. **A last check.** putio deletes each file from put.io once it is safely
+   downloaded; setup asks before going ahead.
+
+It then writes the configuration below (keeping an old one as
+`config.toml.bak`), and on a Mac offers to download every hour from then on
+([Schedule](#schedule)).
 
 ## Sync
 
