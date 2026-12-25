@@ -103,18 +103,30 @@ not revoke anything. Revoke it on the
 [API page](https://app.put.io/oauth) and issue a
 new one.
 
-In Docker, pass the token in at run time rather than baking it into an image:
+In Docker, pass the token in at run time rather than baking it into an image.
+The image, `ghcr.io/ukanga/putio`, runs `putio` and includes rclone:
 
 ```sh
-docker run --rm --env-file ~/.config/putio/env putio <folder-id>
+docker run --rm --env-file ~/.config/putio/env ghcr.io/ukanga/putio <folder-id>
 docker run --rm -v ~/.config/putio/token:/token:ro \
-    -e PUTIO_TOKEN_FILE=/token putio <folder-id>
+    -e PUTIO_TOKEN_FILE=/token ghcr.io/ukanga/putio <folder-id>
+```
+
+For `putio sync`, mount the configuration and every destination at the paths
+the configuration names:
+
+```sh
+docker run --rm \
+    -v ~/.config/putio:/config:ro \
+    -e PUTIO_TOKEN_FILE=/config/token -e PUTIO_CONFIG=/config/config.toml \
+    -v /media/tv:/media/tv \
+    ghcr.io/ukanga/putio sync
 ```
 
 Note that the download URLs `putio` prints are themselves short-lived
 credentials: anyone who has one can fetch the file without a token. They end up
-in shell history and in `aria2c`'s command line, which is visible to other users
-on a shared host.
+in shell history and in the command line of whatever downloads them, which is
+visible to other users on a shared host.
 
 ## Setup
 
