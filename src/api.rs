@@ -90,7 +90,19 @@ pub struct Entry {
     /// Folder names from the listed folder down to the file, outermost first.
     /// Empty for a file directly inside the listed folder.
     pub folders: Vec<String>,
+    /// The ids of `folders`, in the same order.
+    pub folder_ids: Vec<i64>,
     pub file: File,
+}
+
+impl Entry {
+    fn new(folders: &[(i64, String)], file: File) -> Entry {
+        Entry {
+            folders: folders.iter().map(|(_, name)| name.clone()).collect(),
+            folder_ids: folders.iter().map(|(id, _)| *id).collect(),
+            file,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -182,6 +194,12 @@ impl Client {
         self.fetch_files_page(parent_id, 100, Some("FOLDER"))
     }
 
+    /// Everything directly inside `parent_id`, files and folders alike, up to
+    /// `per_page` of them.
+    pub fn list_folder(&self, parent_id: i64, per_page: i8) -> Result<Vec<File>> {
+        self.fetch_files_page(parent_id, per_page, None)
+    }
+
     /// Like [`Client::list_files`], but each file comes with the names of the
     /// folders between `parent_id` and it, outermost first.
     ///
@@ -204,12 +222,12 @@ impl Client {
         parent_id: i64,
         per_page: i8,
         file_type: Option<&str>,
-        folders: &[String],
+        folders: &[(i64, String)],
         entries: &mut Vec<Entry>,
     ) -> Result<()> {
         let inside = |folder: &File| {
             let mut path = folders.to_vec();
-            path.push(folder.name.clone());
+            path.push((folder.id, folder.name.clone()));
             path
         };
         if let Some(ft) = file_type {
@@ -219,10 +237,7 @@ impl Client {
             }
             // Fetch the requested type.
             for file in self.fetch_files_page(parent_id, per_page, Some(ft))? {
-                entries.push(Entry {
-                    folders: folders.to_vec(),
-                    file,
-                });
+                entries.push(Entry::new(folders, file));
             }
         } else {
             // Unfiltered: one call, recurse on FOLDER inline, return everything else.
@@ -230,10 +245,7 @@ impl Client {
                 if file.file_type == "FOLDER" {
                     self.walk(file.id, per_page, None, &inside(&file), entries)?;
                 } else {
-                    entries.push(Entry {
-                        folders: folders.to_vec(),
-                        file,
-                    });
+                    entries.push(Entry::new(folders, file));
                 }
             }
         }

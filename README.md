@@ -174,6 +174,7 @@ destination = "/media/tv"
 file_type = "VIDEO"                     # optional
 max_per_run = 1                         # optional; unlimited when absent
 delete_types = ["ARCHIVE", "IMAGE", "TEXT", "FILE"]
+delete_names = ["readme.*", "sample.*", "*.sample.*"]  # optional; see below
 
 [[folder]]
 name = "Movies"
@@ -219,6 +220,16 @@ How it behaves:
 - **Nothing is overwritten.** A file already at the destination with put.io's
   size counts as delivered and put.io's copy is deleted; one with a different
   size is left alone, with a warning.
+- **`delete_names` deletes junk without downloading it.** putio deletes a file
+  from put.io if its whole name matches a pattern, even if the file is a real
+  episode with an odd name. It then deletes any put.io folders left with
+  nothing in them. Patterns ignore case, and `*` stands for any text. If
+  `file_type` is set, putio checks only files of that type. If you leave
+  `delete_names` out, putio deletes videos named `readme.*` or `sample.*`, and
+  still downloads documents such as `readme.txt`. Your own list replaces that
+  default, and `delete_names = []` turns it off. putio compares names and does
+  not scan for viruses, so it still downloads malware that is named like an
+  episode.
 - **`after` runs a command of yours** once a run has delivered files into that
   folder, for example to tell a media server to rescan. It runs with `sh -c`,
   gets the delivered paths as `"$@"`, and `PUTIO_FOLDER` and

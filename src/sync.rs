@@ -8,11 +8,11 @@
 //! driven by something other than `putio`'s arguments.
 
 use crate::api::{Client, Entry, File, FileType};
-use crate::config::{FolderConfig, Layout};
+use crate::config::{FolderConfig, Layout, DEFAULT_DELETE_NAMES};
 use crate::rclone::{self, Rclone};
 use anyhow::{bail, Context, Result};
 use log::{debug, info, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -108,10 +108,10 @@ pub struct SyncReport {
     pub destination_missing: bool,
 }
 
-/// Bring `folder` down: download each file into the staging directory, delete
-/// it from put.io, move it into the destination, then delete the
-/// `delete_types` from put.io. Each delivered path is written to `out` and
-/// recorded in `report`.
+/// Bring `folder` down: delete the junk named by `delete_names` from put.io,
+/// download each other file into the staging directory, delete it from put.io,
+/// move it into the destination, then delete the `delete_types` from put.io.
+/// Each delivered path is written to `out` and recorded in `report`.
 ///
 /// put.io's copy is deleted before the move, not after. A failed delete then
 /// leaves a finished file in staging, which the next run delivers without
@@ -145,9 +145,26 @@ pub fn sync_folder(
     let root = client.folder_path(folder.putio_id)?;
     let remotes = remote_paths(&root, &entries);
     let mut downloaded: u32 = 0;
+    let mut junked = HashSet::new();
 
     for (entry, remote) in entries.iter().zip(remotes) {
         let file = &entry.file;
+        if is_junk(folder.delete_names.as_deref(), file) {
+            info!(
+                "{}: deleting {} from put.io without downloading it (delete_names)",
+                folder.label(),
+                file.name
+            );
+            client.delete(file.id)?;
+            junked.insert(file.id);
+            delete_emptied_folders(
+                &entry.folder_ids,
+                &mut junked,
+                |id| client.list_folder(id, EMPTY_CHECK_PAGE),
+                |id| client.delete(id),
+            );
+            continue;
+        }
         let target = match target_path(&folder.destination, folder.layout, entry) {
             Ok(target) => target,
             Err(e) => {
@@ -235,6 +252,88 @@ pub fn sync_folder(
         )?;
     }
     Ok(())
+}
+
+/// Whether `file` is junk to delete without downloading: its name matches one
+/// of the folder's `delete_names`. If the folder sets none, it is junk if it is
+/// a video and its name matches one of [`DEFAULT_DELETE_NAMES`].
+fn is_junk(delete_names: Option<&[String]>, file: &File) -> bool {
+    match delete_names {
+        Some(patterns) => patterns.iter().any(|p| name_matches(p, &file.name)),
+        None => {
+            file.file_type == FileType::Video.as_str()
+                && DEFAULT_DELETE_NAMES
+                    .iter()
+                    .any(|p| name_matches(p, &file.name))
+        }
+    }
+}
+
+/// Whether the whole of `name` matches `pattern`, ignoring case, where `*`
+/// stands for any text, including none.
+fn name_matches(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.to_lowercase();
+    let name = name.to_lowercase();
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(mut name) = name.strip_prefix(start) else {
+        return false;
+    };
+    let (middle, end) = rest.rsplit_once('*').unwrap_or(("", rest));
+    // The earliest place for each part leaves the most room for the next.
+    for part in middle.split('*') {
+        match name.find(part) {
+            Some(at) => name = &name[at + part.len()..],
+            None => return false,
+        }
+    }
+    name.ends_with(end)
+}
+
+/// Entries to ask for when checking that a folder is empty.
+const EMPTY_CHECK_PAGE: i8 = 100;
+
+/// Delete the folders that are empty once a junk file is gone. `folder_ids`
+/// are the folders containing the file, outermost first, without the synced
+/// folder. Works from the innermost folder out and stops at the first one with
+/// anything in it.
+///
+/// [`delete_parent_if_empty`] checks only for videos, because it runs after the
+/// folder's video was delivered. Here the real video may still be in an archive
+/// beside the junk, so a file of any type keeps the folder.
+///
+/// `deleted` holds the ids this run has deleted, because put.io may still list
+/// them. This function adds the folders it deletes. A failure is logged and
+/// does not stop the run, for the same reason as in `delete_parent_if_empty`.
+fn delete_emptied_folders(
+    folder_ids: &[i64],
+    deleted: &mut HashSet<i64>,
+    list: impl Fn(i64) -> Result<Vec<File>>,
+    delete: impl Fn(i64) -> Result<()>,
+) {
+    for &id in folder_ids.iter().rev() {
+        let items = match list(id) {
+            Ok(items) => items,
+            Err(e) => {
+                warn!("Could not check whether folder {} is empty: {:#}", id, e);
+                return;
+            }
+        };
+        // If the page is full, the folder may hold more than it lists.
+        if items.len() >= EMPTY_CHECK_PAGE as usize
+            || items.iter().any(|item| !deleted.contains(&item.id))
+        {
+            debug!("Folder {} is not empty, keeping it", id);
+            return;
+        }
+        debug!("Deleting empty folder {}", id);
+        if let Err(e) = delete(id) {
+            warn!("Could not delete empty folder {}: {:#}", id, e);
+            return;
+        }
+        deleted.insert(id);
+    }
 }
 
 /// Run `folder`'s `after` command, if it has one and `delivered` is not
@@ -532,6 +631,7 @@ mod tests {
     fn entry(folders: &[&str], name: &str) -> Entry {
         Entry {
             folders: folders.iter().map(|f| f.to_string()).collect(),
+            folder_ids: (100..).take(folders.len()).collect(),
             file: File {
                 content_type: String::new(),
                 file_type: "VIDEO".to_string(),
@@ -541,6 +641,111 @@ mod tests {
                 size: 0,
             },
         }
+    }
+
+    #[test]
+    fn names_match_whole_ignoring_case() {
+        for (pattern, name) in [
+            ("readme.*", "readme.mkv"),
+            ("readme.*", "README.MKV"),
+            ("ReadMe.mkv", "readme.mkv"),
+            ("*.sample.*", "Show.S01E01.Sample.mkv"),
+            ("*sample*", "sample"),
+            ("a*b*c", "a-b-b-c"),
+            ("*.mkv", "a.mkv.mkv"),
+            ("é*", "É.mkv"),
+        ] {
+            assert!(name_matches(pattern, name), "{:?} {:?}", pattern, name);
+        }
+        for (pattern, name) in [
+            ("readme.*", "Show readme.mkv"),
+            ("readme.*", "readme"),
+            ("sample.*", "The Sample S01E01.mkv"),
+            ("*.sample.*", "The Sample S01E01.mkv"),
+            ("*.sample.*", "sample.mkv"),
+            ("readme.mkv", "readme.mkv.mp4"),
+            ("ab*ba", "aba"),
+            ("a*b*b", "ab"),
+            ("readme.mkv", "readmeXmkv"),
+        ] {
+            assert!(!name_matches(pattern, name), "{:?} {:?}", pattern, name);
+        }
+    }
+
+    fn file(name: &str, file_type: &str) -> File {
+        File {
+            file_type: file_type.to_string(),
+            ..entry(&[], name).file
+        }
+    }
+
+    #[test]
+    fn readme_and_sample_videos_are_junk_by_default() {
+        assert!(is_junk(None, &file("readme.mkv", "VIDEO")));
+        assert!(is_junk(None, &file("Sample.mp4", "VIDEO")));
+        assert!(!is_junk(None, &file("Show S01E01.mkv", "VIDEO")));
+        assert!(!is_junk(None, &file("The Sample S01E01.mkv", "VIDEO")));
+        // Someone's document, not a junk video.
+        assert!(!is_junk(None, &file("readme.txt", "TEXT")));
+        assert!(!is_junk(None, &file("sample.pdf", "PDF")));
+    }
+
+    #[test]
+    fn delete_names_replaces_the_default() {
+        let patterns = ["trailer.*".to_string()];
+        assert!(is_junk(Some(&patterns), &file("trailer.mkv", "VIDEO")));
+        assert!(is_junk(Some(&patterns), &file("trailer.txt", "TEXT")));
+        assert!(!is_junk(Some(&patterns), &file("readme.mkv", "VIDEO")));
+        assert!(!is_junk(Some(&[]), &file("readme.mkv", "VIDEO")));
+    }
+
+    /// Which folders go after junk file 1 is deleted from folder 11, inside
+    /// folder 10, when put.io lists `contents` as (folder, ids inside).
+    fn emptied(contents: &[(i64, &[i64])], already_deleted: &[i64]) -> Vec<i64> {
+        let gone = std::cell::RefCell::new(Vec::new());
+        let mut deleted: HashSet<i64> = already_deleted.iter().copied().collect();
+        delete_emptied_folders(
+            &[10, 11],
+            &mut deleted,
+            |id| {
+                let (_, ids) = contents
+                    .iter()
+                    .find(|(folder, _)| *folder == id)
+                    .context("no such folder")?;
+                Ok(ids
+                    .iter()
+                    .map(|&id| File {
+                        id,
+                        ..entry(&[], "x").file
+                    })
+                    .collect())
+            },
+            |id| {
+                gone.borrow_mut().push(id);
+                Ok(())
+            },
+        );
+        gone.into_inner()
+    }
+
+    #[test]
+    fn emptied_folders_go_from_the_inside_out() {
+        assert_eq!(emptied(&[(11, &[]), (10, &[])], &[1]), [11, 10]);
+        // put.io still lists what was just deleted.
+        assert_eq!(emptied(&[(11, &[1]), (10, &[11])], &[1]), [11, 10]);
+        // Two junk files in one folder, both deleted.
+        assert_eq!(emptied(&[(11, &[1, 2]), (10, &[11])], &[1, 2]), [11, 10]);
+    }
+
+    #[test]
+    fn a_folder_with_anything_left_is_kept() {
+        assert_eq!(emptied(&[(11, &[]), (10, &[11, 5])], &[1]), [11]);
+        assert!(emptied(&[(11, &[1, 5]), (10, &[11])], &[1]).is_empty());
+        // The folder may hold more than one full page.
+        let full: Vec<i64> = (1..=100).collect();
+        assert!(emptied(&[(11, &full), (10, &[])], &full).is_empty());
+        // If the listing fails, the folder may not be empty.
+        assert!(emptied(&[(10, &[])], &[1]).is_empty());
     }
 
     #[test]
