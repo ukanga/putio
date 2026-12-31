@@ -532,7 +532,7 @@ fn list_dir(dir: &Path) -> Result<Vec<String>> {
 }
 
 /// Delete `file`'s parent folder if the file came from a subfolder of
-/// `root_id` that is now empty of videos.
+/// `root_id` that is now empty.
 ///
 /// Best-effort, unlike the file delete that precedes it: that one has already
 /// succeeded, so aborting here would leave the file gone from put.io with the
@@ -560,29 +560,30 @@ fn parent_safe_to_delete(client: &Client, file: &File, per_page: i8) -> Result<b
         "Checking if parent {} is safe to delete (file: {})",
         file.parent_id, file.name
     );
-    // Always ask for VIDEO, whatever the caller filtered on: the rule is
-    // "keep folders that still hold videos", and a FILE or IMAGE filter
-    // would hide every video sibling from this check.
+    // Look at every file type, not just videos: deleting a put.io folder
+    // deletes everything inside it, so any other file (an audiobook chapter,
+    // a subtitle, an image) that has not been delivered yet must keep the
+    // folder alive.
     //
     // One more entry than the caller's per_page, so the listing has room for
     // the just-deleted file (put.io may still list it) and for at least one
     // survivor. At per_page=1 the check would otherwise be blind.
-    let files = client.list_files(file.parent_id, per_page.saturating_add(1), Some("VIDEO"))?;
+    let files = client.list_files(file.parent_id, per_page.saturating_add(1), None)?;
     debug!("Found {} total files in parent directory", files.len());
     for file_in_dir in files {
         debug!(
             "  Checking file: {} (type: {}, id: {})",
             file_in_dir.name, file_in_dir.file_type, file_in_dir.id
         );
-        if file_in_dir.file_type == "VIDEO" && file_in_dir.id != file.id {
+        if file_in_dir.id != file.id {
             debug!(
-                "Another VIDEO found ({}), parent NOT safe to delete",
+                "Another file found ({}), parent NOT safe to delete",
                 file_in_dir.name
             );
             return Ok(false);
         }
     }
-    debug!("No other videos in parent, parent IS safe to delete");
+    debug!("No other files in parent, parent IS safe to delete");
     Ok(true)
 }
 
