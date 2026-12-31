@@ -7,7 +7,7 @@
 //! Takes plain options rather than the command line's `Config`, so it can be
 //! driven by something other than `putio`'s arguments.
 
-use crate::api::{Client, Entry, File, FileType};
+use crate::api::{Client, Entry, File, FileType, Pages};
 use crate::config::{FolderConfig, Layout, DEFAULT_DELETE_NAMES};
 use crate::rclone::{self, Rclone};
 use anyhow::{bail, Context, Result};
@@ -53,11 +53,13 @@ pub fn download(
     let downloaded_files = list_dir(dir)?;
     let file_type = options.file_type.map(FileType::as_str);
 
-    let files = client.list_files(options.parent_id, options.per_page, file_type)?;
-    debug!("Total files to process: {}", files.len());
+    let entries = client.list_tree(options.parent_id, options.per_page, file_type, Pages::First)?;
+    debug!("Total files to process: {}", entries.len());
     let mut num_printed: u32 = 0;
+    let mut deleted = HashSet::new();
 
-    for file in files {
+    for entry in entries {
+        let file = &entry.file;
         debug!(
             "Processing file: {} (type: {}, id: {})",
             file.name, file.file_type, file.id
@@ -76,8 +78,7 @@ pub fn download(
             // Strict: the rename below moves the local copy out of the way,
             // so a delete that did not take means a later run downloads the
             // file again. Failing here leaves both copies in place to retry.
-            client.delete(file.id)?;
-            delete_parent_if_empty(client, &file, options.parent_id, options.per_page)?;
+            delete_entry(client, &entry, &mut deleted)?;
             let completed_dir = dir.join("completed");
             if !completed_dir.is_dir() {
                 fs::create_dir(&completed_dir)
@@ -140,12 +141,12 @@ pub fn sync_folder(
     fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
 
     let file_type = folder.file_type.map(FileType::as_str);
-    let entries = client.list_tree(folder.putio_id, folder.per_page, file_type)?;
+    let entries = client.list_tree(folder.putio_id, folder.per_page, file_type, Pages::All)?;
     debug!("{}: {} files on put.io", folder.label(), entries.len());
     let root = client.folder_path(folder.putio_id)?;
     let remotes = remote_paths(&root, &entries);
     let mut downloaded: u32 = 0;
-    let mut junked = HashSet::new();
+    let mut deleted = HashSet::new();
 
     for (entry, remote) in entries.iter().zip(remotes) {
         let file = &entry.file;
@@ -155,14 +156,7 @@ pub fn sync_folder(
                 folder.label(),
                 file.name
             );
-            client.delete(file.id)?;
-            junked.insert(file.id);
-            delete_emptied_folders(
-                &entry.folder_ids,
-                &mut junked,
-                |id| client.list_folder(id, EMPTY_CHECK_PAGE),
-                |id| client.delete(id),
-            );
+            delete_entry(client, entry, &mut deleted)?;
             continue;
         }
         let target = match target_path(&folder.destination, folder.layout, entry) {
@@ -182,8 +176,7 @@ pub fn sync_folder(
                     "{} is already in place; deleting it from put.io",
                     target.display()
                 );
-                client.delete(file.id)?;
-                delete_parent_if_empty(client, file, folder.putio_id, folder.per_page)?;
+                delete_entry(client, entry, &mut deleted)?;
             } else {
                 warn!(
                     "{}: {} already exists and is a different size ({} bytes, put.io has {}); \
@@ -233,8 +226,7 @@ pub fn sync_folder(
         }
 
         // Strict, as in `download`: see this function's documentation.
-        client.delete(file.id)?;
-        delete_parent_if_empty(client, file, folder.putio_id, folder.per_page)?;
+        delete_entry(client, entry, &mut deleted)?;
         deliver(&staged, &target)?;
         info!("Delivered {}", target.display());
         writeln!(out, "{}", target.display())?;
@@ -242,13 +234,15 @@ pub fn sync_folder(
     }
 
     if !folder.delete_types.is_empty() {
-        cleanup(
+        delete_files_of_types(
             client,
             &CleanupOptions {
                 parent_id: folder.putio_id,
                 per_page: folder.per_page,
                 delete_types: folder.delete_types.clone(),
             },
+            Pages::All,
+            &mut deleted,
         )?;
     }
     Ok(())
@@ -294,18 +288,36 @@ fn name_matches(pattern: &str, name: &str) -> bool {
 /// Entries to ask for when checking that a folder is empty.
 const EMPTY_CHECK_PAGE: i8 = 100;
 
-/// Delete the folders that are empty once a junk file is gone. `folder_ids`
-/// are the folders containing the file, outermost first, without the synced
-/// folder. Works from the innermost folder out and stops at the first one with
+/// Delete `entry`'s file from put.io, then any folders that leaves empty.
+/// `deleted` holds the ids deleted so far in this run.
+///
+/// Fails only if the file cannot be deleted. See [`delete_emptied_folders`].
+fn delete_entry(client: &Client, entry: &Entry, deleted: &mut HashSet<i64>) -> Result<()> {
+    client.delete(entry.file.id)?;
+    deleted.insert(entry.file.id);
+    delete_emptied_folders(
+        &entry.folder_ids,
+        deleted,
+        |id| client.list_folder(id, EMPTY_CHECK_PAGE),
+        |id| client.delete(id),
+    );
+    Ok(())
+}
+
+/// Delete the folders that are empty once a file is gone. `folder_ids` are the
+/// folders containing the file, outermost first, without the synced folder.
+/// Works from the innermost folder out and stops at the first one with
 /// anything in it.
 ///
-/// [`delete_parent_if_empty`] checks only for videos, because it runs after the
-/// folder's video was delivered. Here the real video may still be in an archive
-/// beside the junk, so a file of any type keeps the folder.
+/// Deleting a put.io folder deletes everything inside it, so a file of any
+/// type keeps the folder, and so does a subfolder. The file may be waiting for
+/// a later run, or be one that putio does not download.
 ///
 /// `deleted` holds the ids this run has deleted, because put.io may still list
-/// them. This function adds the folders it deletes. A failure is logged and
-/// does not stop the run, for the same reason as in `delete_parent_if_empty`.
+/// them. This function adds the folders it deletes.
+///
+/// A failure is logged and does not stop the run. The file is already deleted,
+/// so stopping here would leave its delivery unfinished.
 fn delete_emptied_folders(
     folder_ids: &[i64],
     deleted: &mut HashSet<i64>,
@@ -486,19 +498,36 @@ fn libc_exdev() -> i32 {
 }
 
 /// Cleanup step: for each of `options.delete_types`, list matching files on
-/// put.io and delete them. Empty parent folders are removed when safe.
+/// put.io and delete them, then any folders that leaves empty. Looks at the
+/// first `per_page` entries of each folder.
 pub fn cleanup(client: &Client, options: &CleanupOptions) -> Result<()> {
+    delete_files_of_types(client, options, Pages::First, &mut HashSet::new())
+}
+
+/// [`cleanup`], reading `pages` of each folder. `deleted` holds the ids deleted
+/// so far in this run.
+fn delete_files_of_types(
+    client: &Client,
+    options: &CleanupOptions,
+    pages: Pages,
+    deleted: &mut HashSet<i64>,
+) -> Result<()> {
     for delete_type in &options.delete_types {
         let type_name = delete_type.as_str();
-        let files = client.list_files(options.parent_id, options.per_page, Some(type_name))?;
-        debug!("Cleanup: found {} files of type {}", files.len(), type_name);
-        for file in files {
+        let entries =
+            client.list_tree(options.parent_id, options.per_page, Some(type_name), pages)?;
+        debug!(
+            "Cleanup: found {} files of type {}",
+            entries.len(),
+            type_name
+        );
+        for entry in entries {
+            let file = &entry.file;
             debug!(
                 "Deleting file with ID: {} (file: {}, type: {})",
                 file.id, file.name, file.file_type
             );
-            client.delete(file.id)?;
-            delete_parent_if_empty(client, &file, options.parent_id, options.per_page)?;
+            delete_entry(client, &entry, deleted)?;
         }
     }
     Ok(())
@@ -529,62 +558,6 @@ fn list_dir(dir: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(files)
-}
-
-/// Delete `file`'s parent folder if the file came from a subfolder of
-/// `root_id` that is now empty.
-///
-/// Best-effort, unlike the file delete that precedes it: that one has already
-/// succeeded, so aborting here would leave the file gone from put.io with the
-/// run unfinished. An empty folder left behind costs nothing and the next run
-/// tries again.
-fn delete_parent_if_empty(client: &Client, file: &File, root_id: i64, per_page: i8) -> Result<()> {
-    if file.parent_id == root_id || !parent_safe_to_delete(client, file, per_page)? {
-        return Ok(());
-    }
-    debug!(
-        "Deleting empty parent directory with ID: {} (file: {})",
-        file.parent_id, file.name
-    );
-    if let Err(e) = client.delete(file.parent_id) {
-        warn!(
-            "Could not delete parent directory {} (file: {}): {}",
-            file.parent_id, file.name, e
-        );
-    }
-    Ok(())
-}
-
-fn parent_safe_to_delete(client: &Client, file: &File, per_page: i8) -> Result<bool> {
-    debug!(
-        "Checking if parent {} is safe to delete (file: {})",
-        file.parent_id, file.name
-    );
-    // Look at every file type, not just videos: deleting a put.io folder
-    // deletes everything inside it, so any other file (an audiobook chapter,
-    // a subtitle, an image) that has not been delivered yet must keep the
-    // folder alive.
-    //
-    // One more entry than the caller's per_page, so the listing has room for
-    // the just-deleted file (put.io may still list it) and for at least one
-    // survivor. At per_page=1 the check would otherwise be blind.
-    let files = client.list_files(file.parent_id, per_page.saturating_add(1), None)?;
-    debug!("Found {} total files in parent directory", files.len());
-    for file_in_dir in files {
-        debug!(
-            "  Checking file: {} (type: {}, id: {})",
-            file_in_dir.name, file_in_dir.file_type, file_in_dir.id
-        );
-        if file_in_dir.id != file.id {
-            debug!(
-                "Another file found ({}), parent NOT safe to delete",
-                file_in_dir.name
-            );
-            return Ok(false);
-        }
-    }
-    debug!("No other files in parent, parent IS safe to delete");
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -736,6 +709,24 @@ mod tests {
         assert_eq!(emptied(&[(11, &[1]), (10, &[11])], &[1]), [11, 10]);
         // Two junk files in one folder, both deleted.
         assert_eq!(emptied(&[(11, &[1, 2]), (10, &[11])], &[1, 2]), [11, 10]);
+    }
+
+    /// Show/ep.mkv was delivered while Show/Subs/ep.txt was still there. Once
+    /// the text file goes too, both folders do.
+    #[test]
+    fn a_folder_kept_by_a_nested_file_goes_with_it() {
+        let (show, subs, video, text) = (10, 11, 5, 1);
+        assert_eq!(
+            emptied(&[(subs, &[text]), (show, &[video, subs])], &[video, text]),
+            [subs, show]
+        );
+    }
+
+    /// Nothing but empty subfolders in sight, but they keep the folder, as
+    /// files may come after them.
+    #[test]
+    fn subfolders_keep_a_folder() {
+        assert_eq!(emptied(&[(11, &[]), (10, &[11, 20, 21])], &[1]), [11]);
     }
 
     #[test]

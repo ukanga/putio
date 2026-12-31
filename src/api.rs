@@ -109,7 +109,18 @@ impl Entry {
 struct Files {
     files: Vec<File>,
     status: String,
-    total: i32,
+    /// Where the next page starts. Null or absent on the last page.
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+/// How much of each folder to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pages {
+    /// The first `per_page` entries.
+    First,
+    /// Every entry, `per_page` at a time.
+    All,
 }
 
 /// The parts of `GET /files/{id}` that [`Client::folder_path`] needs.
@@ -173,35 +184,22 @@ impl Client {
         Ok(client.post(url).headers(headers))
     }
 
-    /// Recursively list files under `parent_id`, optionally filtered by
-    /// `file_type` (e.g. `Some("VIDEO")`). Folders are walked, not returned.
-    pub fn list_files(
-        &self,
-        parent_id: i64,
-        per_page: i8,
-        file_type: Option<&str>,
-    ) -> Result<Vec<File>> {
-        Ok(self
-            .list_tree(parent_id, per_page, file_type)?
-            .into_iter()
-            .map(|entry| entry.file)
-            .collect())
-    }
-
     /// The folders directly inside `parent_id` (0 for the top level), up to
     /// 100 of them.
     pub fn list_folders(&self, parent_id: i64) -> Result<Vec<File>> {
-        self.fetch_files_page(parent_id, 100, Some("FOLDER"))
+        self.fetch_files(parent_id, 100, Some("FOLDER"), Pages::First)
     }
 
     /// Everything directly inside `parent_id`, files and folders alike, up to
     /// `per_page` of them.
     pub fn list_folder(&self, parent_id: i64, per_page: i8) -> Result<Vec<File>> {
-        self.fetch_files_page(parent_id, per_page, None)
+        self.fetch_files(parent_id, per_page, None, Pages::First)
     }
 
-    /// Like [`Client::list_files`], but each file comes with the names of the
-    /// folders between `parent_id` and it, outermost first.
+    /// Recursively list files under `parent_id`, optionally filtered by
+    /// `file_type` (e.g. `Some("VIDEO")`). Folders are walked, not returned.
+    /// Each file comes with the folders between `parent_id` and it, outermost
+    /// first.
     ///
     /// When `file_type` is `Some(t)`, the API returns only files of that type, so
     /// folders are fetched separately to drive recursion. When `None`, a single
@@ -211,9 +209,10 @@ impl Client {
         parent_id: i64,
         per_page: i8,
         file_type: Option<&str>,
+        pages: Pages,
     ) -> Result<Vec<Entry>> {
         let mut entries = Vec::new();
-        self.walk(parent_id, per_page, file_type, &[], &mut entries)?;
+        self.walk(parent_id, per_page, file_type, pages, &[], &mut entries)?;
         Ok(entries)
     }
 
@@ -222,6 +221,7 @@ impl Client {
         parent_id: i64,
         per_page: i8,
         file_type: Option<&str>,
+        pages: Pages,
         folders: &[(i64, String)],
         entries: &mut Vec<Entry>,
     ) -> Result<()> {
@@ -232,18 +232,25 @@ impl Client {
         };
         if let Some(ft) = file_type {
             // Fetch + recurse into subfolders.
-            for folder in self.fetch_files_page(parent_id, per_page, Some("FOLDER"))? {
-                self.walk(folder.id, per_page, Some(ft), &inside(&folder), entries)?;
+            for folder in self.fetch_files(parent_id, per_page, Some("FOLDER"), pages)? {
+                self.walk(
+                    folder.id,
+                    per_page,
+                    Some(ft),
+                    pages,
+                    &inside(&folder),
+                    entries,
+                )?;
             }
             // Fetch the requested type.
-            for file in self.fetch_files_page(parent_id, per_page, Some(ft))? {
+            for file in self.fetch_files(parent_id, per_page, Some(ft), pages)? {
                 entries.push(Entry::new(folders, file));
             }
         } else {
             // Unfiltered: one call, recurse on FOLDER inline, return everything else.
-            for file in self.fetch_files_page(parent_id, per_page, None)? {
+            for file in self.fetch_files(parent_id, per_page, None, pages)? {
                 if file.file_type == "FOLDER" {
-                    self.walk(file.id, per_page, None, &inside(&file), entries)?;
+                    self.walk(file.id, per_page, None, pages, &inside(&file), entries)?;
                 } else {
                     entries.push(Entry::new(folders, file));
                 }
@@ -252,13 +259,14 @@ impl Client {
         Ok(())
     }
 
-    /// Fetch one page of files from put.io for a given `parent_id`, optionally
-    /// filtered by `file_type` (e.g. `Some("VIDEO")`, `Some("FOLDER")`).
-    fn fetch_files_page(
+    /// Fetch what is directly inside `parent_id`, optionally filtered by
+    /// `file_type` (e.g. `Some("VIDEO")`, `Some("FOLDER")`).
+    fn fetch_files(
         &self,
         parent_id: i64,
         per_page: i8,
         file_type: Option<&str>,
+        pages: Pages,
     ) -> Result<Vec<File>> {
         let mut url = format!(
             "https://api.put.io/v2/files/list?parent_id={}&per_page={}",
@@ -269,30 +277,28 @@ impl Client {
             url.push_str(ft);
         }
         debug!(
-            "Listing files for parent_id={} per_page={} file_type={:?}",
-            parent_id, per_page, file_type
+            "Listing files for parent_id={} per_page={} file_type={:?} pages={:?}",
+            parent_id, per_page, file_type, pages
         );
-        let response = send_with_retry(self.get(&url)?)?;
-        if response.status().is_success() {
-            let response_files: Files = response.json()?;
-            debug!(
-                "Got {} files (status: {})",
-                response_files.files.len(),
-                response_files.status
-            );
-            Ok(response_files.files)
-        } else {
-            let status = response.status();
-            debug!(
-                "files_list failed for parent_id={}: HTTP {}",
-                parent_id, status
-            );
-            let detail = format!(
-                "Error listing files for parent_id={}: {}",
-                parent_id,
-                api_error_message(response, status)
-            );
-            Err(Problem::from_status(status, detail))
+        let first = files_page(parent_id, self.get(&url)?)?;
+        match pages {
+            Pages::First => Ok(first.files),
+            Pages::All => all_pages(first, |cursor| {
+                let url = format!(
+                    "https://api.put.io/v2/files/list/continue?per_page={}",
+                    per_page
+                );
+                let body = json!({ "cursor": cursor }).to_string();
+                files_page(
+                    parent_id,
+                    self.post(&url)?
+                        .header(
+                            reqwest::header::CONTENT_TYPE,
+                            reqwest::header::HeaderValue::from_static("application/json"),
+                        )
+                        .body(body),
+                )
+            }),
         }
     }
 
@@ -373,6 +379,44 @@ impl Client {
         }
         delete_outcome(file_id, status, response.json::<ApiError>().ok())
     }
+}
+
+/// `first` and every page after it, fetching each with the cursor of the one
+/// before. A page that cannot be read fails the whole listing.
+fn all_pages(first: Files, mut next: impl FnMut(&str) -> Result<Files>) -> Result<Vec<File>> {
+    let mut files = first.files;
+    let mut cursor = first.cursor;
+    while let Some(at) = cursor.filter(|c| !c.is_empty()) {
+        let page = next(&at)?;
+        files.extend(page.files);
+        // Asking again from the same place would never end.
+        if page.cursor.as_deref() == Some(at.as_str()) {
+            bail!("put.io returned the same page of a listing twice");
+        }
+        cursor = page.cursor;
+    }
+    Ok(files)
+}
+
+/// Send a listing request for `parent_id` and read the page it returns.
+fn files_page(parent_id: i64, request: reqwest::blocking::RequestBuilder) -> Result<Files> {
+    let response = send_with_retry(request)?;
+    let status = response.status();
+    if status.is_success() {
+        let page: Files = response.json()?;
+        debug!("Got {} files (status: {})", page.files.len(), page.status);
+        return Ok(page);
+    }
+    debug!(
+        "files_list failed for parent_id={}: HTTP {}",
+        parent_id, status
+    );
+    let detail = format!(
+        "Error listing files for parent_id={}: {}",
+        parent_id,
+        api_error_message(response, status)
+    );
+    Err(Problem::from_status(status, detail))
 }
 
 /// Send `builder`, retrying on transient transport errors (e.g. the
@@ -568,6 +612,50 @@ mod tests {
 
     // The root folder has no parent, so put.io answers a parent_id=0 listing
     // with a parent object whose every field is null.
+    /// A page of files with these ids, as put.io sends it.
+    fn page(ids: &[i64], cursor: &str) -> Files {
+        let files: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                json!({"content_type": "", "file_type": "VIDEO", "id": id,
+                       "name": "a.mkv", "parent_id": 1, "size": 0})
+            })
+            .collect();
+        let cursor: serde_json::Value = serde_json::from_str(cursor).unwrap();
+        serde_json::from_value(json!({"files": files, "status": "OK", "cursor": cursor})).unwrap()
+    }
+
+    #[test]
+    fn all_pages_follows_the_cursor_to_the_end() {
+        for end in ["null", "\"\""] {
+            let mut asked = Vec::new();
+            let files = all_pages(page(&[1, 2], "\"x\""), |cursor| {
+                asked.push(cursor.to_string());
+                Ok(match cursor {
+                    "x" => page(&[3], "\"y\""),
+                    _ => page(&[4], end),
+                })
+            })
+            .unwrap();
+            let ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+            assert_eq!(ids, [1, 2, 3, 4]);
+            assert_eq!(asked, ["x", "y"]);
+        }
+    }
+
+    #[test]
+    fn a_single_page_asks_for_no_more() {
+        let files = all_pages(page(&[1], "null"), |_| panic!("asked for more")).unwrap();
+        assert_eq!(files.len(), 1);
+    }
+
+    /// Part of a listing must not pass for all of it.
+    #[test]
+    fn all_pages_fails_if_a_page_fails_or_repeats() {
+        assert!(all_pages(page(&[1], "\"x\""), |_| bail!("no")).is_err());
+        assert!(all_pages(page(&[1], "\"x\""), |_| Ok(page(&[2], "\"x\""))).is_err());
+    }
+
     #[test]
     fn files_deserialize_root_listing() {
         let json = r#"{"files":[],"parent":{"content_type":null,"file_type":null,
