@@ -14,6 +14,8 @@
 //! file_type = "VIDEO"               # only bring down this type; optional
 //! max_per_run = 1                   # optional; unlimited when absent
 //! delete_types = ["ARCHIVE", "IMAGE", "TEXT", "FILE"]
+//! delete_names = ["readme.*", "sample.*"]       # never download, just delete;
+//!                                   # when absent, these two, videos only
 //! after = "~/bin/rescan \"$@\""     # optional; run after files are delivered
 //!
 //! [rclone]                          # optional
@@ -71,6 +73,10 @@ fn default_streams() -> u32 {
     10
 }
 
+/// The `delete_names` patterns used when a folder does not set its own. They
+/// apply only to videos, so a document such as `readme.txt` is still downloaded.
+pub const DEFAULT_DELETE_NAMES: [&str; 2] = ["readme.*", "sample.*"];
+
 /// One put.io folder and the local directory it is brought down into.
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +106,12 @@ pub struct FolderConfig {
     /// File types to delete from this folder on put.io after the downloads.
     #[serde(default)]
     pub delete_types: Vec<FileType>,
+    /// Name patterns for junk files, which are deleted from put.io without
+    /// being downloaded. A pattern must match the whole file name, ignoring
+    /// case, and `*` stands for any text. If `file_type` is set, only files of
+    /// that type are checked. When absent, videos matching
+    /// [`DEFAULT_DELETE_NAMES`] are deleted; an empty list deletes nothing.
+    pub delete_names: Option<Vec<String>>,
     /// A shell command run once after a run that delivered files into this
     /// folder's destination, with their paths as `"$@"`; for example, to tell
     /// a media server to rescan. putio knows nothing about what it does.
@@ -177,6 +189,9 @@ impl SyncConfig {
             if folder.per_page < 1 {
                 bail!("{}: per_page must be at least 1", folder.label());
             }
+            for pattern in folder.delete_names.iter().flatten() {
+                check_delete_name(pattern).with_context(|| folder.label())?;
+            }
             folder.destination = absolute(&folder.label(), "destination", &folder.destination)?;
             if let Some(staging) = &folder.staging {
                 folder.staging = Some(absolute(&folder.label(), "staging", staging)?);
@@ -184,6 +199,27 @@ impl SyncConfig {
         }
         Ok(config)
     }
+}
+
+/// Refuse a `delete_names` pattern that names no particular file, or that has
+/// a `/`, which no file name can match.
+fn check_delete_name(pattern: &str) -> Result<()> {
+    if pattern
+        .chars()
+        .all(|c| c == '*' || c == '.' || c.is_whitespace())
+    {
+        bail!(
+            "delete_names: \"{}\" does not name any particular file",
+            pattern
+        );
+    }
+    if pattern.contains('/') {
+        bail!(
+            "delete_names: \"{}\" has a /, but only file names are compared, not folders",
+            pattern
+        );
+    }
+    Ok(())
 }
 
 /// `path` with `~` expanded, refused unless it is then absolute.
@@ -325,6 +361,37 @@ mod tests {
             "#,
         )
         .is_err());
+    }
+
+    fn with_delete_names(list: &str) -> Result<SyncConfig> {
+        SyncConfig::parse(&format!(
+            "[[folder]]\nputio_id = 1\ndestination = \"/tmp\"\ndelete_names = {}\n",
+            list
+        ))
+    }
+
+    #[test]
+    fn delete_names_can_be_set_or_emptied() {
+        let config = SyncConfig::parse(FULL).unwrap();
+        assert_eq!(config.folders[0].delete_names, None);
+        let config = with_delete_names(r#"["readme.*", "*.sample.*"]"#).unwrap();
+        assert_eq!(
+            config.folders[0].delete_names,
+            Some(vec!["readme.*".to_string(), "*.sample.*".to_string()])
+        );
+        let config = with_delete_names("[]").unwrap();
+        assert_eq!(config.folders[0].delete_names, Some(vec![]));
+    }
+
+    /// Matching files are deleted without a download, so a pattern that matches
+    /// everything is an error.
+    #[test]
+    fn delete_names_refuses_patterns_that_name_nothing() {
+        for pattern in ["", " ", "*", "**", "*.*", ".", "readme/*"] {
+            let err = with_delete_names(&format!("[\"{}\"]", pattern))
+                .expect_err(&format!("{:?} must be refused", pattern));
+            assert!(format!("{:#}", err).contains("delete_names"), "{:#}", err);
+        }
     }
 
     #[test]
