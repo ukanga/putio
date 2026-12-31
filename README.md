@@ -244,7 +244,13 @@ How it behaves:
   cleared. Set `notify = false` at the top of the file to turn them off.
 - **One folder failing does not stop the others**; the command exits non-zero
   if any failed.
-- `--per-page` is `per_page` here, and defaults to 10.
+- **Every file in the folder is considered.** `per_page` (default 10) is only
+  how many entries each put.io listing request asks for. `putio sync` keeps
+  asking until it has them all.
+- **A put.io folder is deleted once it is empty**, and so are the folders around
+  it, up to the one you sync. putio keeps a folder with anything left in it,
+  including files it does not download, such as an `.nfo` when `file_type` is
+  `VIDEO`. Use `delete_types` or `delete_names` to remove those.
 
 ## Schedule
 

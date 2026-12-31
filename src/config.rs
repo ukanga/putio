@@ -100,7 +100,7 @@ pub struct FolderConfig {
     /// Most files to download from this folder in one run. Unlimited when
     /// absent. Files already delivered are always finished off.
     pub max_per_run: Option<u32>,
-    /// Entries per put.io listing request.
+    /// Entries per put.io listing request. Every page is read, whatever this is.
     #[serde(default = "default_per_page")]
     pub per_page: i8,
     /// File types to delete from this folder on put.io after the downloads.
