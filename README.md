@@ -210,7 +210,9 @@ How it behaves:
   file starts again on the next run.
 - **Retries are logged as warnings**, so throttling shows up: put.io answering
   HTTP 429 or 5xx, a dropped connection, and rclone's own retries. Of rclone's
-  other output only its errors and notices are kept, with the token masked.
+  other output only its errors and notices are kept. putio masks your token. It
+  also masks everything after the `?` in a link, because a download link has its
+  own token there.
   `grep WARN ~/Library/Logs/putio/sync.log` lists them on a Mac.
 - **Files rclone cannot name exactly are skipped**, with a warning: two files
   of the same name in one put.io folder, and names with `/`, `\` or control

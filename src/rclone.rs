@@ -76,10 +76,10 @@ impl Rclone {
                 let Ok(line) = line else { break };
                 match triage(&line) {
                     Some(Said::Retry(text)) => {
-                        warn!("rclone: {}", mask(text, self.token.expose()))
+                        warn!("rclone: {}", mask_secrets(text, self.token.expose()))
                     }
                     Some(Said::Problem(text)) => {
-                        eprintln!("rclone: {}", mask(text, self.token.expose()))
+                        eprintln!("rclone: {}", mask_secrets(text, self.token.expose()))
                     }
                     None => {}
                 }
@@ -163,6 +163,38 @@ fn triage(line: &str) -> Option<Said<'_>> {
     } else {
         None
     }
+}
+
+/// Mask the account token and the query string of every link in `text`. The
+/// query string of a put.io download link holds a separate token, and anyone
+/// with the link can download the file.
+fn mask_secrets(text: &str, token: &str) -> String {
+    mask_queries(&mask(text, token))
+}
+
+/// Replace the query string of every link in `text` with `***`. A link ends at
+/// a space, a quote or an angle bracket.
+fn mask_queries(text: &str) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        let (before, link) = rest.split_at(scheme + "://".len());
+        masked.push_str(before);
+        let end = link
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
+            .unwrap_or(link.len());
+        let (link, after) = link.split_at(end);
+        match link.split_once('?') {
+            Some((address, _)) => {
+                masked.push_str(address);
+                masked.push_str("?***");
+            }
+            None => masked.push_str(link),
+        }
+        rest = after;
+    }
+    masked.push_str(rest);
+    masked
 }
 
 /// `text` with every copy of `secret` replaced by `***`.
@@ -369,6 +401,36 @@ mod tests {
             "Setting --putio-token=\"***\" from environment"
         );
         assert_eq!(mask("nothing here", ""), "nothing here");
+    }
+
+    #[test]
+    fn the_query_of_a_download_link_is_masked() {
+        for (text, want) in [
+            (
+                "low level retry 1/10 (error Get \"https://s1.example.com/a/b.mkv?oauth_token=XYZ&e=9\": EOF)",
+                "low level retry 1/10 (error Get \"https://s1.example.com/a/b.mkv?***\": EOF)",
+            ),
+            (
+                "from https://a.example/x?t=XYZ to http://b.example/y?t=XYZ&u=https://c.example/?v=XYZ failed",
+                "from https://a.example/x?*** to http://b.example/y?*** failed",
+            ),
+            // A bracket does not end a link, because a token could contain one.
+            ("(https://a.example/x?t=(XYZ)XYZ)", "(https://a.example/x?***"),
+            ("https://a.example/x?t=XYZ", "https://a.example/x?***"),
+            ("Get \"https://a.example/x\": EOF?", "Get \"https://a.example/x\": EOF?"),
+            ("é: is this it? no://", "é: is this it? no://"),
+            ("nothing here", "nothing here"),
+        ] {
+            assert_eq!(mask_queries(text), want);
+        }
+    }
+
+    #[test]
+    fn the_token_and_links_are_masked_together() {
+        assert_eq!(
+            mask_secrets("abc429 https://abc429.example/?t=XYZ", "abc429"),
+            "*** https://***.example/?***"
+        );
     }
 
     #[test]
